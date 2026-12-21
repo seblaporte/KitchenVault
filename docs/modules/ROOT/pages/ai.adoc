@@ -22,13 +22,13 @@ KitchenVault intègre trois fonctionnalités IA indépendantes, chacune pilotée
 |`POST /api/v1/chat/recipe`
 
 |Liste de courses
-|Fusionne, catégorise et dé-doublonne les ingrédients des recettes planifiées — voir xref:ai-shopping-list.adoc[]
-|Non
+|Range par rayon les ingrédients que le code a fusionnés et additionnés — voir xref:ai-shopping-list.adoc[]
+|Non (cache `ingredient_category`)
 |Non
 |Interne (`ShoppingListService.consolidate()`)
 |===
 
-Chaque agent est une interface Java annotée, dont LangChain4J génère l'implémentation au démarrage via `AgenticServices.agentBuilder(...)`.
+Chaque agent est une interface Java annotée, dont LangChain4J génère l'implémentation au démarrage via `AiServices.builder(...)` (de simples AI Services : `AgenticServices.agentBuilder(...)` émettait un avertissement à chaque appel hors système multi-agents).
 Il n'y a *pas* d'appel d'outils (`@Tool`) dans l'implémentation actuelle : chaque agent retourne directement un objet structuré (un `record` Java), que le service métier appelant utilise pour écrire en base — l'IA ne touche jamais la base de données elle-même.
 
 Cette page décrit l'infrastructure partagée par les trois fonctionnalités : le modèle de langage, la recherche sémantique (RAG), la mémoire de conversation et la configuration. Le détail de chaque fonctionnalité est documenté sur sa page dédiée.
@@ -58,7 +58,7 @@ package "Spring Boot" {
   component "WeeklyMealPlanAgent" as A1
   component "PlannerIntentAgent" as A0
   component "RecipeSuggestionAgent" as A2
-  component "ShoppingListConsolidationAgent" as A3
+  component "IngredientCategorizationAgent" as A3
 
   component "AiConfig\n(beans LangChain4J)" as Cfg
   component "RecipeCandidateSelector" as Sel
@@ -118,7 +118,7 @@ WMPS --> PG3 : session / pendingChanges
 
 == Stack technique
 
-* *LangChain4J `1.13.1`* (+ module `langchain4j-agentic` `1.13.1-beta23`) — définition des agents, sortie structurée, RAG, mémoire.
+* *LangChain4J `1.13.1`* — AI Services, sortie structurée (JSON Schema strict), RAG, mémoire.
 * *OVH AI Endpoints* — fournisseur unique pour le LLM et les embeddings, via une API compatible OpenAI. LangChain4J s'y connecte avec les classes standard `OpenAiChatModel` / `OpenAiEmbeddingModel` (aucune intégration spécifique OVH n'est nécessaire).
 * *pgvector* — extension PostgreSQL pour le stockage et la recherche vectorielle (RAG).
 
@@ -145,7 +145,8 @@ participant "EmbeddingModel\n(bge-m3)" as Embed
 database "pgvector\nrecipe_embedding_store" as PG
 
 Trigger -> Svc : indexAllRecipes() [@Async]
-Svc -> Repo : findAll()
+Svc -> PG : embedding_index_run (RUNNING)
+Svc -> Repo : findAll() [transaction courte, lecture seule]
 Repo --> Svc : List<Recipe>
 Svc -> Svc : RecipeEmbeddingText.of(recipe)\n+ métadonnée recipeId, pour chaque recette
 
@@ -156,13 +157,16 @@ end
 
 Svc -> PG : removeAll()
 Svc -> PG : addAll(embeddings, segments)
+Svc -> PG : embedding_index_run (SUCCESS + nombre,\nou FAILED + cause)
 @enduml
 ....
+
+Chaque indexation est historisée dans `embedding_index_run` (début, fin, statut, recettes indexées, cause d'échec). L'écran d'administration affiche le nombre de recettes indexées par rapport au catalogue, ainsi que la date et le résultat de la dernière indexation (`AdminStatsDto.embeddingIndex`) : un jeton OVH expiré, qui laissait autrefois l'index vide sans rien signaler, y apparaît désormais en clair. En cas d'échec, l'index existant est conservé.
 
 Déclenchement de l'indexation :
 
 * automatiquement après chaque synchronisation Cookidoo réussie (`SyncService`, sync manuelle ou planifiée) ;
-* manuellement via `POST /api/v1/embeddings/index` (202 Accepted, exécution asynchrone) — utile après un changement de modèle d'embedding ou une migration de schéma, indépendamment d'une sync Cookidoo.
+* manuellement via `POST /api/v1/embeddings/index` (202 Accepted, exécution asynchrone ; résultat visible ensuite dans l'administration) — utile après un changement de modèle d'embedding ou une migration de schéma, indépendamment d'une sync Cookidoo.
 
 Chaque recette est convertie (`RecipeEmbeddingText`) en un texte qui la décrit avec les mots qu'emploie l'utilisateur, par exemple :
 
@@ -220,7 +224,7 @@ database "chat_message" as DB
 
 AI -> Window : getMessages(sessionId)
 Window -> Store : getMessages(sessionId)
-Store -> DB : SELECT role, content\nWHERE session_id = ?\nORDER BY created_at ASC
+Store -> DB : SELECT role, content\nWHERE session_id = ?\nORDER BY id ASC
 DB --> Store : rows
 Store --> Window : List<ChatMessage>\n(désérialisées depuis JSON)
 
@@ -236,6 +240,12 @@ Store -> DB : DELETE WHERE session_id = ?
 Store -> DB : INSERT (role, content) × N
 @enduml
 ....
+
+Les messages sont relus dans l'ordre de leur `id` : `updateMessages()` réécrit toute la session dans une seule transaction, où `NOW()` est constant, si bien que tous les messages partagent le même `created_at`.
+
+Chaque session a sa propre mémoire (clé `sessionId`) : ouvrir une conversation n'efface jamais celle d'une autre. Seul `ChatSessionCleanupService` purge les messages, par ancienneté.
+
+Pour le planificateur, la mémoire ne contient que le texte brut des messages de l'utilisateur et les réponses de l'agent. Le contexte du tour (planning, contraintes, candidates) est passé dans le message système, dont la mémoire ne garde qu'une version (`alwaysKeepSystemMessageFirst`) : le prompt ne grossit plus à chaque tour et le LLM ne revoit plus d'anciennes listes de candidates.
 
 Chaque message est sérialisé en JSON avec son rôle (`USER`, `AI`, `TOOL_EXECUTION_RESULT`, `SYSTEM`). Le rôle `TOOL_EXECUTION_RESULT` existe dans le store pour compatibilité avec l'API `ChatMemoryStore` de LangChain4J, mais n'est jamais produit actuellement puisqu'aucun agent n'utilise d'outils (`@Tool`).
 
@@ -266,12 +276,20 @@ ai:
     api-key: ${OVH_AI_ENDPOINTS_ACCESS_TOKEN:}
     model-name: gpt-oss-120b
     base-url: https://oai.endpoints.kepler.ai.cloud.ovh.net/v1
+    timeout: 120s                       # durée maximale d'un appel
+    max-retries: 2                      # relances sur erreur transitoire
+    log-requests: false                 # prompts complets dans les logs : true en profil dev seulement
+    strict-json-schema: true            # sortie structurée imposée (response_format json_schema strict)
+    reasoning-effort: low               # low | medium | high ; vide = défaut du modèle (medium)
 
   ovh-embedding:
     api-key: ${OVH_AI_ENDPOINTS_ACCESS_TOKEN:}
     model-name: bge-m3
     base-url: https://oai.endpoints.kepler.ai.cloud.ovh.net/v1
     dimension: 1024
+    timeout: 60s
+    max-retries: 2
+    log-requests: false
 
   shopping-list:
     basic-necessities:                  # exclus de la liste de courses par défaut
@@ -279,8 +297,8 @@ ai:
       - sel
       - poivre
       - huile
-      - "huile d'olive"
-      - sucre
+      - "huile d'olive"               # exclus aussi avec un qualificatif (« sucre en poudre »),
+      - sucre                         # pas avec un complément (« farine de sarrasin »)
       - farine
       - beurre
       - vinaigre
@@ -292,6 +310,10 @@ ai:
       - paprika
       - cumin
 ----
+
+*Sortie structurée stricte.* Avec `strict-json-schema: true`, OVH contraint le décodage au schéma JSON que LangChain4J dérive du type de retour de l'agent (vérifié sur `gpt-oss-120b`). En mode strict, tous les champs sont requis et une énumération n'admet pas `null` : c'est pourquoi `WeeklyPlanAgentResult.AgentAction` a une valeur explicite `NONE` (sans elle, le modèle était forcé de choisir `CLEAR_PENDING` à chaque tour).
+
+*Pannes de l'IA.* Les échecs d'appel sont classés (`AiFailure`) : `AI_AUTHENTICATION_FAILED` (jeton OVH refusé), `AI_UNAVAILABLE` (délai, quota, erreur serveur) ou `AI_ERROR`. Les endpoints IA répondent alors `503` avec `ErrorDto.code`, et le front affiche un message dédié.
 
 Le LLM de chat et le modèle d'embedding partagent la *même* variable d'environnement `OVH_AI_ENDPOINTS_ACCESS_TOKEN` et la même URL de base OVH AI Endpoints — seuls les `model-name` diffèrent.
 
@@ -338,4 +360,16 @@ purgeExpiredSessions()
 
 * xref:ai-meal-planner.adoc[Planification hebdomadaire] — la fonctionnalité principale : sélection des candidates, extraction d'intention, garde-fous, machine d'état des modifications en attente, flux complet.
 * xref:ai-recipe-chat.adoc[Suggestion de recettes] — chat libre de recherche de recette.
-* xref:ai-shopping-list.adoc[Liste de courses] — consolidation IA des ingrédients.
+* xref:ai-shopping-list.adoc[Liste de courses] — consolidation des ingrédients (en code) et rangement par rayon (IA).
+
+== Jeu d'évaluation du planificateur
+
+`WeeklyPlannerEvaluation` (tests backend, tag `llm-eval`) exécute le pipeline complet contre le *vrai* LLM, sur une base Testcontainers et un catalogue synthétique de 50 recettes (dont des desserts, des plats au porc, des plats au four et des plats longs). Scénarios : génération simple, « sans porc », « végétarien », « que des plats rapides », jours sans four + absence, modification puis « Proposer autre chose ». Vérifications automatiques : aucun dessert, refus et durées respectés, pas de doublon, identifiants valides, aucun identifiant dans la réponse. Les durées de chaque tour sont affichées en fin d'exécution.
+
+À lancer avant toute modification de prompt, de modèle ou de réglage (jamais exécuté par `mvn test`) :
+
+[source,bash]
+----
+set -a; source .env; set +a
+mvn test -pl backend -Dtest=WeeklyPlannerEvaluation -Dsurefire.failIfNoSpecifiedTests=false
+----

@@ -35,14 +35,14 @@ Principe directeur : *le code choisit les recettes candidates, le LLM compose la
 
 == L'agent : `WeeklyMealPlanAgent`
 
-Interface LangChain4J à sortie structurée, avec mémoire par session (voir xref:ai.adoc[]). Elle n'a *ni outil ni RAG* : les recettes qu'elle peut utiliser lui sont fournies dans le message, déjà sélectionnées par `RecipeCandidateSelector`.
+Interface LangChain4J à sortie structurée, avec mémoire par session (voir xref:ai.adoc[]). Elle n'a *ni outil ni RAG* : les recettes qu'elle peut utiliser lui sont fournies dans le contexte du tour (message système), déjà sélectionnées par `RecipeCandidateSelector`.
 
 [source,java]
 ----
 public interface WeeklyMealPlanAgent {
 
     @SystemMessage("""...""")   // voir décomposition ci-dessous
-    @UserMessage("{{userMessage}}")
+    // le prompt se termine par la variable {{context}} : planning, contraintes, candidates du tour
     @Agent(description = "Planifie le menu de la semaine complète via collecte de contraintes et génération de menu")
     WeeklyPlanAgentResult chat(@MemoryId String sessionId, @V("userMessage") String userMessage);
 }
@@ -98,7 +98,7 @@ record WeeklyPlanAgentResult(
     String reply,                          // réponse conversationnelle en Markdown
     List<QuickAction> quickActions,        // chips contextuels : { label, action }
     List<MealSlotAssignment> mealAssignments, // { date, mealType, recipeId, recipeName }
-    AgentAction action                     // APPLY_PENDING | CLEAR_PENDING | null
+    AgentAction action                     // NONE | APPLY_PENDING | CLEAR_PENDING
 ) {}
 ----
 
@@ -249,18 +249,21 @@ alt aucune recette en base
   Svc --> HTTP : throw EmptyRecipeBaseException
   HTTP --> Utilisateur : 422 Unprocessable Entity
 else base non vide
-  Svc -> Sess : findById(sessionId) ou création\n(+ contraintes persistées au 1er message)
-  opt texte libre (remarques au 1er message, ou message non-commande)
+  opt texte libre (remarques au 1er message, ou message non-commande) [hors transaction]
     Svc -> Intent : extract(texte)
     Intent --> Svc : PlannerIntent {desire, excludedIngredients, maxTotalMinutes}
   end
+  == Transaction 1 (courte) ==
+  Svc -> Sess : findById(sessionId) ou création\n(+ contraintes persistées au 1er message)
   Svc -> Plan : getWeekPlan(weekStart)
   Plan --> Svc : List<MealPlanEntry>
   Svc -> Sel : select(CandidateRequest)
   Sel --> Svc : List<RecipeCandidate>
-  Svc -> Svc : buildEnrichedMessage()\n[Contexte session] + [Planning courant]\n+ [Contraintes de la semaine]? + [Recettes candidates]\n+ [Message utilisateur]
-  Svc -> AI : chat(sessionId, enrichedMessage)
+  Svc -> Svc : buildContext()\n[Contexte session] + [Planning courant]\n+ [Contraintes de la semaine]? + [Recettes candidates]
+  == Hors transaction ==
+  Svc -> AI : chat(sessionId, context, message)
   AI --> Svc : WeeklyPlanAgentResult
+  == Transaction 2 ==
 
   alt result.action == APPLY_PENDING
     Svc -> Plan : upsertEntry(...) pour chaque pending change
@@ -289,19 +292,20 @@ end
 @enduml
 ....
 
-=== Message enrichi envoyé au LLM
+Aucune connexion JDBC n'est tenue pendant un appel au LLM (plusieurs secondes chacun) : l'extraction d'intention et la planification se font hors transaction, entre une préparation courte et l'application du résultat.
 
-`buildEnrichedMessage()` construit un texte brut (pas d'appel d'outil) injecté comme variable `{{userMessage}}` :
+=== Contexte du tour envoyé au LLM
+
+`buildContext()` construit un texte brut, injecté dans le message système via la variable `{{context}}`. Le message de l'utilisateur est envoyé tel quel, sans enrichissement : la mémoire de conversation ne garde ainsi que le texte brut des échanges et une seule version du contexte, la plus récente.
 
 ----
 [Contexte de session]
-sessionId: abc-123
 weekStart: 2026-08-31
 initialDone: true
 
 [Planning courant — semaine du 2026-08-31]
-MONDAY 2026-08-31 | Déjeuner: Salade de quinoa (id: 7f1e...) | Dîner: (vide)
-TUESDAY 2026-09-01 | Déjeuner: (vide) | Dîner: Curry de légumes (id: 9a2b...)
+MONDAY 2026-08-31 | LUNCH: Salade de quinoa (id: 7f1e...) | DINNER: (vide)
+TUESDAY 2026-09-01 | LUNCH: (vide) | DINNER: Curry de légumes (id: 9a2b...)
 ... (7 jours)
 
 [Contraintes de la semaine]      ← relues depuis la session à chaque tour
@@ -314,10 +318,9 @@ Remarques : pas de poisson
 - id: 3f2a… | Gratin de poireaux | 45 min | facile | catégories : … | ingrédients : … | [de saison : poireau]
 - id: 8c41… | Wok de poulet | 25 min | … | [favorite], [correspond à l'envie]
 ... (20 à 40 lignes)
-
-[Message utilisateur]
-Change le dîner de mardi, je n'aime pas le curry
 ----
+
+Les créneaux sont libellés `LUNCH` / `DINNER`, comme dans la sortie attendue : avec des libellés français, le modèle recopiait parfois « Déjeuner » dans `mealType`, et `validateAssignments()` rejetait toute la semaine. Les libellés français restent acceptés par sécurité.
 
 Les listes favoris / à découvrir / à exclure ne sont jamais déversées en entier : elles n'agissent qu'à travers le tirage borné des candidates (<<selection-des-candidates>>), dont la taille ne dépend pas de celle des listes.
 
@@ -356,7 +359,7 @@ Les listes favoris / à découvrir / à exclure ne sont jamais déversées en en
 |Chips contextuels (`label` affiché, `action` renvoyé comme prochain `message`).
 |===
 
-Erreurs : `422` si la base de recettes est vide, `503` si l'appel au LLM échoue.
+Erreurs : `422` si la base de recettes est vide, `503` si l'appel au LLM échoue, avec `ErrorDto.code` (`AI_AUTHENTICATION_FAILED`, `AI_UNAVAILABLE` ou `AI_ERROR`).
 
 == Intégration frontend
 

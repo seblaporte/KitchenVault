@@ -1,6 +1,5 @@
 package fr.seblaporte.kitchenvault.ai.agent;
 
-import dev.langchain4j.agentic.Agent;
 import dev.langchain4j.service.MemoryId;
 import dev.langchain4j.service.SystemMessage;
 import dev.langchain4j.service.UserMessage;
@@ -22,6 +21,5 @@ public interface RecipeSuggestionAgent {
             Place les IDs des recettes mentionnées uniquement dans le champ recipeIds de ta réponse structurée, pas dans le texte.
             """)
     @UserMessage("{{userRequest}}")
-    @Agent(description = "Suggère des recettes adaptées via recherche sémantique")
     RecipeSuggestionResult suggestRecipes(@MemoryId String sessionId, @V("userRequest") String userRequest);
 }

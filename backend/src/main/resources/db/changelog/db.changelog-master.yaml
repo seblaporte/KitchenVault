@@ -31,3 +31,7 @@ databaseChangeLog:
       file: db/changelog/changes/015-recipe-list-settings.yaml
   - include:
       file: db/changelog/changes/016-weekly-plan-session-diversity.yaml
+  - include:
+      file: db/changelog/changes/017-embedding-index-run.yaml
+  - include:
+      file: db/changelog/changes/018-ingredient-category.yaml

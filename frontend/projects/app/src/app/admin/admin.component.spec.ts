@@ -89,6 +89,36 @@ describe('AdminComponent', () => {
     discardPeriodicTasks();
   }));
 
+  it('should show the embedding index size and the cause of a failed indexation', fakeAsync(() => {
+    const { fixture, httpMock } = setupTest();
+    fixture.detectChanges();
+    httpMock.expectOne(`${API}/api/v1/admin/stats`).flush({
+      ...mockStats,
+      embeddingIndex: {
+        indexedRecipes: 0,
+        recipeCount: 42,
+        lastRun: {
+          startedAt: '2026-12-21T08:00:00Z',
+          completedAt: '2026-12-21T08:00:02Z',
+          status: 'FAILED',
+          errorCode: 'AI_AUTHENTICATION_FAILED',
+          errorMessage: 'Forbidden: authentication failed.',
+        },
+      },
+    });
+    httpMock.expectOne(`${API}/api/v1/sync/latest`).flush(mockSyncSuccess);
+    httpMock.match(`${API}/api/v1/admin/stats`);
+    fixture.detectChanges();
+
+    const block: HTMLElement = fixture.nativeElement.querySelector('[data-testid="embedding-index"]');
+    expect(block.textContent).toContain('0');
+    expect(block.textContent).toContain('/ 42 recettes indexées');
+    expect(block.textContent).toContain('Index incomplet');
+    const error: HTMLElement = fixture.nativeElement.querySelector('[data-testid="embedding-index-error"]');
+    expect(error.textContent).toContain('jeton OVH');
+    discardPeriodicTasks();
+  }));
+
   it('catalogCoverage should round and guard against an empty catalog', () => {
     const { component } = setupTest();
     expect(component.catalogCoverage({ windowDays: 56, plannedMeals: 10, distinctRecipes: 1, mealCatalogSize: 3 })).toBe(33);

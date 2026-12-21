@@ -33,7 +33,9 @@ public class PostgresChatMemoryStore implements ChatMemoryStore {
     public List<ChatMessage> getMessages(Object memoryId) {
         String sessionId = memoryId.toString();
         List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT role, content FROM chat_message WHERE session_id = ? ORDER BY created_at ASC",
+                // Ordered by id: updateMessages() rewrites a whole session in one transaction, during
+                // which NOW() is constant, so created_at cannot order the messages.
+                "SELECT role, content FROM chat_message WHERE session_id = ? ORDER BY id ASC",
                 sessionId);
 
         List<ChatMessage> messages = new ArrayList<>();
@@ -70,10 +72,6 @@ public class PostgresChatMemoryStore implements ChatMemoryStore {
     @Override
     public void deleteMessages(Object memoryId) {
         jdbc.update("DELETE FROM chat_message WHERE session_id = ?", memoryId.toString());
-    }
-
-    public void deleteAllMessages() {
-        jdbc.update("DELETE FROM chat_message");
     }
 
     private String roleOf(ChatMessage message) {

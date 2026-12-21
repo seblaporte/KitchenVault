@@ -17,7 +17,6 @@ import org.springframework.test.web.servlet.MockMvc;
 
 import java.util.List;
 
-import org.springframework.test.annotation.DirtiesContext;
 
 import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -64,8 +63,7 @@ class ChatDelegateTest {
     }
 
     @Test
-    @DirtiesContext(methodMode = DirtiesContext.MethodMode.BEFORE_METHOD)
-    void chatRecipe_newSession_clearsMemory() throws Exception {
+    void chatRecipe_newSession_doesNotTouchOtherSessionsMemory() throws Exception {
         when(recipeSuggestionAgent.suggestRecipes(anyString(), anyString())).thenReturn(new RecipeSuggestionResult("ok", List.of()));
 
         mockMvc.perform(post("/api/v1/chat/recipe")
@@ -82,31 +80,8 @@ class ChatDelegateTest {
                                 """))
                 .andExpect(status().isOk());
 
-        // deleteAllMessages appelé 2 fois : session-1 (première session) + session-2 (changement de session)
-        verify(chatMemoryStore, times(2)).deleteAllMessages();
-    }
-
-    @Test
-    @DirtiesContext(methodMode = DirtiesContext.MethodMode.BEFORE_METHOD)
-    void chatRecipe_sameSession_doesNotClearMemory() throws Exception {
-        when(recipeSuggestionAgent.suggestRecipes(anyString(), anyString())).thenReturn(new RecipeSuggestionResult("ok", List.of()));
-
-        mockMvc.perform(post("/api/v1/chat/recipe")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"sessionId":"session-1","message":"premier message"}
-                                """))
-                .andExpect(status().isOk());
-
-        mockMvc.perform(post("/api/v1/chat/recipe")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"sessionId":"session-1","message":"deuxième message"}
-                                """))
-                .andExpect(status().isOk());
-
-        // deleteAllMessages appelé 1 seule fois (premier appel, session inconnue)
-        verify(chatMemoryStore, times(1)).deleteAllMessages();
+        // La mémoire est isolée par sessionId : aucune purge, ni globale ni ciblée.
+        verifyNoInteractions(chatMemoryStore);
     }
 
 }

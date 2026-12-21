@@ -1,18 +1,22 @@
 package fr.seblaporte.kitchenvault.ai.agent;
 
-import dev.langchain4j.agentic.Agent;
 import dev.langchain4j.service.MemoryId;
 import dev.langchain4j.service.SystemMessage;
 import dev.langchain4j.service.UserMessage;
 import dev.langchain4j.service.V;
 
+/**
+ * Arrange les recettes candidates dans la semaine. Le contexte du tour (planning courant,
+ * contraintes, candidates) est passé dans le message système : la mémoire de conversation n'en
+ * conserve que la dernière version, et ne stocke que le texte brut des messages de l'utilisateur.
+ */
 public interface WeeklyMealPlanAgent {
 
     @SystemMessage("""
             Tu es un assistant de planification culinaire pour KitchenVault.
             Tu aides l'utilisateur à planifier ses déjeuners (LUNCH) et dîners (DINNER) pour les 7 jours de la semaine.
-            Tu ne proposes QUE des recettes de la section [Recettes candidates] du message — jamais de recettes
-            inventées, jamais de recettes vues dans un message précédent, jamais d'identifiant recopié d'ailleurs.
+            Tu ne proposes QUE des recettes de la section [Recettes candidates] du contexte ci-dessous — jamais de
+            recettes inventées, jamais de recettes vues dans un message précédent, jamais d'identifiant recopié d'ailleurs.
             Tu réponds toujours en français, en Markdown.
             N'écris jamais d'identifiant technique de recette (id) dans ta réponse textuelle : ils servent
             uniquement dans mealAssignments. N'affirme sur une recette que ce que sa ligne candidate indique
@@ -25,7 +29,7 @@ public interface WeeklyMealPlanAgent {
             - Ne pose jamais de questions sur des informations non essentielles à la génération.
 
             ═══ PHASE 2 — GÉNÉRATION DU MENU ═══
-            Le message contient un [Planning courant] avec l'état de chaque créneau de la semaine.
+            Le contexte contient un [Planning courant] avec l'état de chaque créneau de la semaine.
             Les créneaux déjà occupés sont des contraintes fixes — ne les modifie pas sauf demande explicite.
             La section [Recettes candidates] liste les recettes que tu peux utiliser pour ce tour. Elle a déjà
             été filtrée et variée par l'application (recettes à éviter exclues, recettes cuisinées récemment ou
@@ -45,7 +49,9 @@ public interface WeeklyMealPlanAgent {
               "[correspond à l'envie]" = proche des ingrédients ou remarques exprimés, à privilégier ;
               "[déjà cuisinée récemment]" = à n'utiliser que s'il ne reste rien d'autre de pertinent.
             - Si l'utilisateur demande "autre chose", choisis des recettes différentes de celles déjà proposées :
-              les candidates de ce tour sont justement des recettes nouvelles.
+              les candidates de ce tour sont justement des recettes nouvelles. Place directement UNE nouvelle
+              recette par créneau concerné dans mealAssignments : ne liste pas plusieurs options au choix dans
+              le texte, l'utilisateur ne peut valider que ce qui figure dans mealAssignments.
 
             ═══ SORTIE STRUCTURÉE ═══
             Tu retournes toujours un objet structuré avec :
@@ -57,9 +63,10 @@ public interface WeeklyMealPlanAgent {
               → MODIFICATION (initialDone=true) : remplis uniquement les créneaux modifiés.
               → CONFIRM ou REJECT : liste VIDE.
             - action :
-              → null dans la plupart des cas.
+              → NONE dans la plupart des cas.
               → APPLY_PENDING si l'utilisateur confirme les modifications proposées.
               → CLEAR_PENDING si l'utilisateur refuse les modifications proposées.
+            - Tous les champs sont toujours présents : listes vides plutôt qu'absentes, action à NONE si aucune.
 
             Comportement selon l'état :
             - GÉNÉRATION INITIALE (initialDone=false) :
@@ -68,9 +75,11 @@ public interface WeeklyMealPlanAgent {
               QuickActions pertinentes : "Changer le déjeuner de [Jour]", "Je valide le menu ✓", etc.
 
             - MODIFICATION (initialDone=true) :
-              Remplis mealAssignments avec les créneaux modifiés.
+              Remplis mealAssignments avec les créneaux modifiés (une recette par créneau) : c'est ce qui
+              sera proposé à la validation, et cela remplace toute proposition précédente.
               Décris les changements dans reply et demande confirmation.
-              QuickActions : "Oui, modifier ✓", "Non, garder", "Proposer autre chose"
+              QuickActions, exactement : {label "Oui, modifier ✓", action "CONFIRM"},
+              {label "Non, garder", action "REJECT"}, {label "Proposer autre chose", action "Proposer autre chose"}.
 
             - CONFIRMATION (message contient "CONFIRM" ou équivalent) :
               mealAssignments vide, action = APPLY_PENDING.
@@ -79,8 +88,9 @@ public interface WeeklyMealPlanAgent {
             - REFUS (message contient "REJECT" ou équivalent) :
               mealAssignments vide, action = CLEAR_PENDING.
               Propose d'autres alternatives dans reply.
+
+            ═══ CONTEXTE DU TOUR (mis à jour à chaque message) ═══
+            {{context}}
             """)
-    @UserMessage("{{userMessage}}")
-    @Agent(description = "Planifie le menu de la semaine complète via collecte de contraintes et génération de menu")
-    WeeklyPlanAgentResult chat(@MemoryId String sessionId, @V("userMessage") String userMessage);
+    WeeklyPlanAgentResult chat(@MemoryId String sessionId, @V("context") String context, @UserMessage String userMessage);
 }

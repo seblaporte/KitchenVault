@@ -2,6 +2,7 @@ import { Component, ElementRef, EventEmitter, Input, OnInit, Output, ViewChild, 
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { catchError, of } from 'rxjs';
+import { aiErrorMessage } from '../../shared/ai-error';
 import { ChatService, MealType, MenuPlanService, RecipeSummaryDto } from '@KitchenVault/api-client';
 import { NgIconComponent, provideIcons } from '@ng-icons/core';
 import { MarkdownComponent } from 'ngx-markdown';
@@ -220,8 +221,8 @@ export class ChatModalComponent implements OnInit {
     this.scrollToBottom();
 
     this.callChatEndpoint(text)
-      .pipe(catchError(() => {
-        this.error.set('Impossible de contacter l\'assistant IA. Veuillez réessayer.');
+      .pipe(catchError(err => {
+        this.error.set(aiErrorMessage(err, 'Impossible de contacter l\'assistant IA. Veuillez réessayer.'));
         return of(null);
       }))
       .subscribe(response => {

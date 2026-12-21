@@ -29,6 +29,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
+import org.springframework.transaction.support.TransactionOperations;
 
 import java.time.LocalDate;
 import java.util.List;
@@ -74,7 +75,8 @@ class WeeklyMealPlanServiceTest {
 
     private WeeklyMealPlanService newService(AiProperties.PlannerProperties planner) {
         return new WeeklyMealPlanService(agent, sessionRepository, mealPlanService, recipeRepository,
-                recipeListService, candidateSelector, intentAgent, new AiProperties(null, null, null, planner));
+                recipeListService, candidateSelector, intentAgent, new AiProperties(null, null, null, planner),
+                TransactionOperations.withoutTransaction());
     }
 
     private static AiProperties.PlannerProperties planner(boolean intentExtraction) {
@@ -102,14 +104,14 @@ class WeeklyMealPlanServiceTest {
                 .thenReturn(Optional.of(newSession));
         when(sessionRepository.save(any())).thenReturn(newSession);
         when(mealPlanService.getWeekPlan(WEEK_START)).thenReturn(List.of());
-        when(agent.chat(anyString(), anyString()))
+        when(agent.chat(anyString(), anyString(), anyString()))
                 .thenReturn(new WeeklyPlanAgentResult("Voici votre menu !", List.of(), List.of(), null));
 
         WeeklyPlanChatResponse response = service.processChat(buildRequest("Planifie ma semaine"));
 
         assertThat(response.getReply()).isEqualTo("Voici votre menu !");
         assertThat(response.getProposedChanges()).isNull();
-        verify(agent).chat(eq("session-1"), anyString());
+        verify(agent).chat(eq("session-1"), anyString(), eq("Planifie ma semaine"));
     }
 
     @Test
@@ -120,7 +122,7 @@ class WeeklyMealPlanServiceTest {
         when(sessionRepository.findById("session-1")).thenReturn(Optional.of(session));
         when(sessionRepository.save(any())).thenReturn(session);
         when(mealPlanService.getWeekPlan(WEEK_START)).thenReturn(List.of());
-        when(agent.chat(anyString(), anyString()))
+        when(agent.chat(anyString(), anyString(), anyString()))
                 .thenReturn(new WeeklyPlanAgentResult("Je propose ce changement.", List.of(), List.of(), null));
 
         WeeklyPlanChatResponse response = service.processChat(buildRequest("Change le dîner de lundi"));
@@ -140,7 +142,7 @@ class WeeklyMealPlanServiceTest {
 
         List<MealSlotAssignment> assignments = List.of(
                 new MealSlotAssignment("2026-05-05", "DINNER", "r1", "Risotto"));
-        when(agent.chat(anyString(), anyString()))
+        when(agent.chat(anyString(), anyString(), anyString()))
                 .thenReturn(new WeeklyPlanAgentResult("Menu généré !", List.of(), assignments, null));
 
         service.processChat(buildRequest("Planifie ma semaine"));
@@ -160,7 +162,7 @@ class WeeklyMealPlanServiceTest {
 
         List<MealSlotAssignment> assignments = List.of(
                 new MealSlotAssignment("2026-05-05", "DINNER", "r1", "Risotto"));
-        when(agent.chat(anyString(), anyString()))
+        when(agent.chat(anyString(), anyString(), anyString()))
                 .thenReturn(new WeeklyPlanAgentResult("Confirmation ?", List.of(), assignments, null));
 
         WeeklyPlanChatResponse response = service.processChat(buildRequest("Change le dîner de mardi"));
@@ -179,7 +181,7 @@ class WeeklyMealPlanServiceTest {
         when(sessionRepository.findById("session-1")).thenReturn(Optional.of(session));
         when(sessionRepository.save(any())).thenReturn(session);
         when(mealPlanService.getWeekPlan(WEEK_START)).thenReturn(List.of());
-        when(agent.chat(anyString(), anyString()))
+        when(agent.chat(anyString(), anyString(), anyString()))
                 .thenReturn(new WeeklyPlanAgentResult("Modifications appliquées !", List.of(), List.of(), AgentAction.APPLY_PENDING));
 
         service.processChat(buildRequest("CONFIRM"));
@@ -197,7 +199,7 @@ class WeeklyMealPlanServiceTest {
         when(sessionRepository.findById("session-1")).thenReturn(Optional.of(session));
         when(sessionRepository.save(any())).thenReturn(session);
         when(mealPlanService.getWeekPlan(WEEK_START)).thenReturn(List.of());
-        when(agent.chat(anyString(), anyString()))
+        when(agent.chat(anyString(), anyString(), anyString()))
                 .thenReturn(new WeeklyPlanAgentResult("Modifications annulées.", List.of(), List.of(), AgentAction.CLEAR_PENDING));
 
         service.processChat(buildRequest("REJECT"));
@@ -215,19 +217,18 @@ class WeeklyMealPlanServiceTest {
                 .thenReturn(Optional.of(session));
         when(sessionRepository.save(any())).thenReturn(session);
         when(mealPlanService.getWeekPlan(WEEK_START)).thenReturn(List.of());
-        when(agent.chat(anyString(), anyString()))
+        when(agent.chat(anyString(), anyString(), anyString()))
                 .thenReturn(new WeeklyPlanAgentResult("Ok", List.of(), List.of(), null));
 
         service.processChat(buildRequest("Planifie"));
 
         verify(agent).chat(eq("session-1"), argThat(msg ->
-                msg.contains("sessionId: session-1") &&
                 msg.contains("weekStart: 2026-05-04") &&
-                msg.contains("initialDone: false")));
+                msg.contains("initialDone: false")), anyString());
     }
 
     @Test
-    void processChat_enrichedMessageContainsCurrentPlan() {
+    void processChat_contextContainsCurrentPlan() {
         when(recipeRepository.count()).thenReturn(5L);
         WeeklyPlanSession session = new WeeklyPlanSession("session-1", WEEK_START);
         when(sessionRepository.findById("session-1"))
@@ -241,17 +242,17 @@ class WeeklyMealPlanServiceTest {
         entry.setRecipeNameSnapshot("Salade niçoise");
         entry.setRecipeIdSnapshot("abc123");
         when(mealPlanService.getWeekPlan(WEEK_START)).thenReturn(List.of(entry));
-        when(agent.chat(anyString(), anyString()))
+        when(agent.chat(anyString(), anyString(), anyString()))
                 .thenReturn(new WeeklyPlanAgentResult("Ok", List.of(), List.of(), null));
 
         service.processChat(buildRequest("Planifie"));
 
         verify(agent).chat(eq("session-1"), argThat(msg ->
-                msg.contains("Salade niçoise") && msg.contains("abc123")));
+                msg.contains("Salade niçoise") && msg.contains("abc123")), anyString());
     }
 
     @Test
-    void processChat_doesNotDumpRecipeListsIntoEnrichedMessage() {
+    void processChat_doesNotDumpRecipeListsIntoContext() {
         // Favorites/discovery recipes reach the LLM only through the bounded candidate draw
         // (RecipeCandidateSelector), never as full lists whose size grows with the user's curation.
         when(recipeRepository.count()).thenReturn(5L);
@@ -261,7 +262,7 @@ class WeeklyMealPlanServiceTest {
                 .thenReturn(Optional.of(session));
         when(sessionRepository.save(any())).thenReturn(session);
         when(mealPlanService.getWeekPlan(WEEK_START)).thenReturn(List.of());
-        when(agent.chat(anyString(), anyString()))
+        when(agent.chat(anyString(), anyString(), anyString()))
                 .thenReturn(new WeeklyPlanAgentResult("Ok", List.of(), List.of(), null));
 
         service.processChat(buildRequest("Planifie ma semaine"));
@@ -269,7 +270,7 @@ class WeeklyMealPlanServiceTest {
         verify(agent).chat(eq("session-1"), argThat(msg ->
                 !msg.contains("Recettes favorites") &&
                 !msg.contains("Recettes à découvrir") &&
-                !msg.contains("Recettes à exclure")));
+                !msg.contains("Recettes à exclure")), anyString());
         verify(recipeListService, never()).getSettings(RecipeListRole.FAVORITES);
         verify(recipeListService, never()).getSettings(RecipeListRole.DISCOVERY);
         verify(recipeListService, never()).getRecipesForRole(any());
@@ -293,7 +294,7 @@ class WeeklyMealPlanServiceTest {
         List<MealSlotAssignment> assignments = List.of(
                 new MealSlotAssignment("2026-05-05", "DINNER", "bad-recipe", "Recette à éviter"),
                 new MealSlotAssignment("2026-05-06", "DINNER", "good-recipe", "Recette ok"));
-        when(agent.chat(anyString(), anyString()))
+        when(agent.chat(anyString(), anyString(), anyString()))
                 .thenReturn(new WeeklyPlanAgentResult("Menu généré !", List.of(), assignments, null));
 
         WeeklyPlanChatResponse response = service.processChat(buildRequest("Planifie ma semaine"));
@@ -305,7 +306,7 @@ class WeeklyMealPlanServiceTest {
     }
 
     @Test
-    void processChat_injectsSelectedCandidatesIntoEnrichedMessage() {
+    void processChat_passesSelectedCandidatesInContext_andRawUserMessage() {
         WeeklyPlanSession session = stubNewSession();
         when(candidateSelector.select(any())).thenReturn(List.of(
                 new RecipeCandidate(recipe("c1", "Curry de lentilles"), RecipeListRole.FAVORITES, false, false)));
@@ -313,11 +314,11 @@ class WeeklyMealPlanServiceTest {
 
         service.processChat(buildRequest("Génère mon menu."));
 
-        verify(agent).chat(eq("session-1"), argThat(msg ->
-                msg.contains("[Recettes candidates]") &&
-                msg.contains("id: c1 | Curry de lentilles") &&
-                msg.contains("[favorite]") &&
-                msg.indexOf("[Recettes candidates]") < msg.indexOf(WeeklyMealPlanService.USER_MESSAGE_MARKER)));
+        verify(agent).chat(eq("session-1"), argThat(context ->
+                context.contains("[Planning courant") &&
+                context.contains("[Recettes candidates]") &&
+                context.contains("id: c1 | Curry de lentilles") &&
+                context.contains("[favorite]")), eq("Génère mon menu."));
         assertThat(session.isInitialDone()).isFalse();
     }
 
@@ -413,7 +414,7 @@ class WeeklyMealPlanServiceTest {
         assertThat(captureCandidateRequest().semanticQuery()).isEqualTo("courgettes");
         verify(agent).chat(eq("session-1"), argThat(msg ->
                 msg.contains("Ingrédients prioritaires : courgettes") &&
-                msg.contains("Jours sans four : FRIDAY")));
+                msg.contains("Jours sans four : FRIDAY")), anyString());
     }
 
     private WeeklyPlanSession stubNewSession() {
@@ -429,7 +430,7 @@ class WeeklyMealPlanServiceTest {
 
     private void stubAgentReply(List<MealSlotAssignment> assignments) {
         when(recipeRepository.count()).thenReturn(5L);
-        when(agent.chat(anyString(), anyString()))
+        when(agent.chat(anyString(), anyString(), anyString()))
                 .thenReturn(new WeeklyPlanAgentResult("Ok", List.of(), assignments, null));
     }
 
@@ -575,12 +576,63 @@ class WeeklyMealPlanServiceTest {
                         new MealSlotAssignment("2026-05-11", "LUNCH", "good-recipe", "Ok"),   // next week
                         new MealSlotAssignment("pas une date", "LUNCH", "good-recipe", "Ok"),
                         new MealSlotAssignment("2026-05-07", "BRUNCH", "good-recipe", "Ok"),
+                        new MealSlotAssignment("2026-05-08", null, "good-recipe", "Ok"),
                         new MealSlotAssignment("2026-05-10", "LUNCH", "good-recipe", "Ok")),  // Sunday: in week
                 DEFAULT_CANDIDATES, List.of(), WEEK_START);
 
         assertThat(valid).containsExactly(
                 new MealSlotAssignment("2026-05-05", "DINNER", "r1", "Risotto"),
                 new MealSlotAssignment("2026-05-10", "LUNCH", "good-recipe", "Recette ok"));
+    }
+
+    @Test
+    void parseMealType_acceptsTheFrenchLabelsCopiedFromTheContext() {
+        assertThat(WeeklyMealPlanService.parseMealType("Déjeuner")).isEqualTo(MealType.LUNCH);
+        assertThat(WeeklyMealPlanService.parseMealType("dîner")).isEqualTo(MealType.DINNER);
+        assertThat(WeeklyMealPlanService.parseMealType(" lunch ")).isEqualTo(MealType.LUNCH);
+        assertThat(WeeklyMealPlanService.parseMealType("BRUNCH")).isNull();
+        assertThat(WeeklyMealPlanService.parseMealType(null)).isNull();
+    }
+
+    @Test
+    void processChat_confirmWithPendingChanges_appliesThemWithoutCallingTheLlm() {
+        when(recipeRepository.count()).thenReturn(5L);
+        WeeklyPlanSession session = new WeeklyPlanSession("session-1", WEEK_START);
+        session.setInitialDone(true);
+        session.setPendingChanges("[{\"date\":\"2026-05-07\",\"mealType\":\"DINNER\",\"recipeId\":\"r7\",\"recipeName\":\"Risotto\"}]");
+        when(sessionRepository.findById("session-1")).thenReturn(Optional.of(session));
+
+        WeeklyPlanChatResponse response = service.processChat(buildRequest("CONFIRM"));
+
+        verify(mealPlanService).upsertEntry(LocalDate.of(2026, 5, 7), MealType.DINNER, "r7");
+        assertThat(session.getPendingChanges()).isNull();
+        assertThat(response.getProposedChanges()).isNullOrEmpty();
+        verifyNoInteractions(agent, intentAgent, candidateSelector);
+    }
+
+    @Test
+    void processChat_rejectWithPendingChanges_clearsThemWithoutCallingTheLlm() {
+        when(recipeRepository.count()).thenReturn(5L);
+        WeeklyPlanSession session = new WeeklyPlanSession("session-1", WEEK_START);
+        session.setInitialDone(true);
+        session.setPendingChanges("[{\"date\":\"2026-05-07\",\"mealType\":\"DINNER\",\"recipeId\":\"r7\",\"recipeName\":\"Risotto\"}]");
+        when(sessionRepository.findById("session-1")).thenReturn(Optional.of(session));
+
+        service.processChat(buildRequest("reject"));
+
+        assertThat(session.getPendingChanges()).isNull();
+        verify(mealPlanService, never()).upsertEntry(any(), any(), any());
+        verifyNoInteractions(agent);
+    }
+
+    @Test
+    void processChat_confirmWithoutPendingChanges_goesToTheLlm() {
+        stubNewSession();
+        stubAgentReply(List.of());
+
+        service.processChat(buildRequest("CONFIRM"));
+
+        verify(agent).chat(eq("session-1"), anyString(), eq("CONFIRM"));
     }
 
     private static RecipeCandidate candidate(String id, String name) {

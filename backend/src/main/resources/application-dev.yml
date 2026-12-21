@@ -1,3 +1,9 @@
+ai:
+  ovh:
+    log-requests: true
+  ovh-embedding:
+    log-requests: true
+
 logging:
   level:
     dev.langchain4j: DEBUG

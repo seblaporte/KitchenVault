@@ -160,16 +160,16 @@ Standard AssertJ is imported statically; AssertJ-DB is called fully qualified to
 `WeeklyMealPlanService` orchestrates everything deterministically. The LLM does not write to the database — it returns a structured output and the service applies changes.
 
 ```
-processChat()
-  ├── Load/create WeeklyPlanSession (persist constraints on first turn, reuse them afterwards)
+processChat()                       (not @Transactional: no JDBC connection held during LLM calls)
   ├── PlannerIntentAgent.extract() on free text (remarks once per session, each non-command message)
-  │     → {desire, excludedIngredients, maxTotalMinutes}; failures are ignored
-  ├── Fetch current week plan → inject into enriched message
-  ├── RecipeCandidateSelector.select() → inject [Recettes candidates] into enriched message
-  ├── agent.chat() → WeeklyPlanAgentResult {
+  │     → {desire, excludedIngredients, maxTotalMinutes}; failures are ignored      [no transaction]
+  ├── Transaction 1: load/create WeeklyPlanSession (persist constraints on first turn), fetch the
+  │     week plan, RecipeCandidateSelector.select(), build the turn context
+  ├── agent.chat(sessionId, context, rawMessage) → WeeklyPlanAgentResult {      [no transaction]
   │     reply, quickActions,
   │     mealAssignments: [{date, mealType, recipeId, recipeName}],
-  │     action: APPLY_PENDING | CLEAR_PENDING | null }
+  │     action: NONE | APPLY_PENDING | CLEAR_PENDING }
+  ├── Transaction 2: apply the result (below)
   ├── If action == APPLY_PENDING → apply pending changes from session
   ├── If action == CLEAR_PENDING → clear pending changes from session
   ├── validateAssignments(): drop ids not offered this turn (nor already in the week),
@@ -182,12 +182,19 @@ processChat()
 
 The agent has **no tools and no RAG retriever**. Candidate recipes are chosen in code by `RecipeCandidateSelector` (`ai/planner/`) and injected as compact lines; the LLM only arranges them into the week.
 
+The turn context (plan, constraints, candidates) goes into the **system message** (`{{context}}` variable): LangChain4J keeps a single system message in memory, so the chat memory only stores raw user/AI messages plus the latest context. Never put the context back into the user message — the prompt would grow every turn and old candidate lists would be replayed.
+
 `RecipeCandidateSelector` builds the pool in tiers — fresh recipes, then recipes planned within `ai.planner.rotation-days` around the week, then recipes already proposed in the session (`WeeklyPlanSession.proposedRecipeIds`) as a last resort. Never proposed: rejected-list recipes, recipes already in the week, non-meal recipes (no category matching `ai.planner.meal-category-prefixes` — desserts, apéritifs, breads…), recipes mentioning a refused ingredient (name, category or ingredient, via accent/plural-tolerant `IngredientMatcher`), recipes over the required max time. In the fresh tier, quotas reserve slots for discovery then favorite recipes; the rest is a weighted random draw (Efraimidis–Spirakis): favorites/discovery weights, seasonal vegetables (`seasonal_vegetable`, fresh forms only, year-round ones ignored) and a rank-based semantic boost from a pgvector search on the user's expressed desire. Never reintroduce a pure similarity top-k: it returned the same recipes every week.
 
 Refused ingredients and time limits stated mid-conversation are persisted in the session's constraints (`intent`); a desire only drives the current turn.
 
 ### Other AI features
 
+- **Agents** are plain `AiServices.builder(...)` (not `AgenticServices.agentBuilder`, which warned on every call). Models are built in `AiConfig` from `ai.ovh.*`: `timeout`, `max-retries`, `log-requests` (dev profile only), `strict-json-schema` (OVH enforces `response_format: json_schema`), `reasoning-effort`.
+- **Strict JSON schema pitfall**: every field becomes required and an enum cannot be `null` — give enums an explicit `NONE` value (see `WeeklyPlanAgentResult.AgentAction`).
+- **AI failures**: `AiFailure.classify()` maps LangChain4J exceptions to `AiErrorCode` (`AI_AUTHENTICATION_FAILED` for a rejected OVH token, `AI_UNAVAILABLE`, `AI_ERROR`); `GlobalExceptionHandler` answers 503 with `ErrorDto.code`. Embedding indexation runs are recorded in `embedding_index_run` and shown on the admin page.
+- **Shopping list**: `IngredientConsolidator` filters basic necessities, merges and sums quantities **in code**; `IngredientCategorizationAgent` only assigns aisles to ingredients missing from the `ingredient_category` cache.
+- **Prompt evaluation**: `WeeklyPlannerEvaluation` runs the planner against the real LLM (never run by `mvn test`): `set -a; source .env; set +a; mvn test -pl backend -Dtest=WeeklyPlannerEvaluation -Dsurefire.failIfNoSpecifiedTests=false`. Run it before any prompt/model/setting change.
 - **Recipe suggestion chat** (`RecipeSuggestionAgent`) uses `DiversifiedRecipeContentRetriever`: top 30 from pgvector (rejected filtered), then 8 drawn with weight `exp(-rank/5)` (×1.5 favorites). It prefixes `ID: …` to each content because the ID is no longer in the indexed text.
 - **Embedding text** is built by `RecipeEmbeddingText` (name, categories, cleaned ingredients, time, qualitative nutrition labels — no ID, no raw numbers). Changing it requires a re-index (`POST /api/v1/embeddings/index` or a Cookidoo sync).
 - **Variety metric**: `StatsService.plannerVariety()` → `AdminStatsDto.plannerVariety` (8-week window, distinct recipes vs meal catalog), shown on the admin page.

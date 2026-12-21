@@ -8,9 +8,12 @@ import dev.langchain4j.store.embedding.EmbeddingSearchResult;
 import dev.langchain4j.store.embedding.EmbeddingStore;
 import fr.seblaporte.kitchenvault.entity.Recipe;
 import fr.seblaporte.kitchenvault.repository.RecipeRepository;
+import dev.langchain4j.exception.AuthenticationException;
+import fr.seblaporte.kitchenvault.generated.model.AiErrorCode;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
@@ -27,16 +30,26 @@ class RecipeEmbeddingServiceTest {
     @Mock RecipeRepository recipeRepository;
     @Mock EmbeddingModel embeddingModel;
     @Mock EmbeddingStore<TextSegment> embeddingStore;
-    @InjectMocks RecipeEmbeddingService service;
+    @Mock EmbeddingIndexRunStore runStore;
+    @Mock PlatformTransactionManager transactionManager;
+    RecipeEmbeddingService service;
+
+    @BeforeEach
+    void setUp() {
+        service = new RecipeEmbeddingService(recipeRepository, embeddingModel, embeddingStore, runStore, transactionManager);
+        lenient().when(runStore.start()).thenReturn(7L);
+    }
 
     @Test
     void indexAllRecipes_emptyRepository_doesNotCallEmbeddingModel() {
         when(recipeRepository.findAll()).thenReturn(List.of());
 
-        service.indexAllRecipes();
+        service.indexAllRecipesNow();
 
         verify(embeddingStore).removeAll();
-        verify(embeddingStore).addAll(List.of(), List.of());
+        verify(embeddingStore, never()).addAll(any(), any());
+        verifyNoInteractions(embeddingModel);
+        verify(runStore).succeed(7L, 0);
     }
 
     @Test
@@ -51,10 +64,28 @@ class RecipeEmbeddingServiceTest {
         when(recipeRepository.findAll()).thenReturn(List.of(recipe));
         when(embeddingModel.embedAll(any(List.class))).thenReturn(Response.from(List.of(embedding)));
 
-        service.indexAllRecipes();
+        service.indexAllRecipesNow();
 
         verify(embeddingStore).removeAll();
         verify(embeddingStore).addAll(eq(List.of(embedding)), any());
+        verify(runStore).succeed(7L, 1);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void indexAllRecipes_rejectedToken_recordsAnAuthenticationFailure_andKeepsTheIndex() {
+        Recipe recipe = new Recipe("r1");
+        recipe.setName("Tarte aux pommes");
+        recipe.setUtensils(new ArrayList<>());
+        recipe.setNotes(new ArrayList<>());
+        when(recipeRepository.findAll()).thenReturn(List.of(recipe));
+        when(embeddingModel.embedAll(any(List.class)))
+                .thenThrow(new AuthenticationException("Forbidden: authentication failed."));
+
+        service.indexAllRecipesNow();
+
+        verify(runStore).fail(7L, AiErrorCode.AI_AUTHENTICATION_FAILED, "Forbidden: authentication failed.");
+        verify(embeddingStore, never()).removeAll();
     }
 
     @Test

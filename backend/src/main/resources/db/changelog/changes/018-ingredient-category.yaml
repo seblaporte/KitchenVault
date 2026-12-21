@@ -1,0 +1,29 @@
+databaseChangeLog:
+
+  - changeSet:
+      id: 018-ingredient-category
+      author: seblaporte
+      comment: >
+        Cache du rayon de chaque ingrédient (nom normalisé → catégorie) : la consolidation de la
+        liste de courses ne demande au LLM que les ingrédients encore inconnus, avec un résultat
+        stable d'une liste à l'autre.
+      changes:
+        - createTable:
+            tableName: ingredient_category
+            columns:
+              - column:
+                  name: ingredient_key
+                  type: varchar(255)
+                  constraints:
+                    primaryKey: true
+              - column:
+                  name: category
+                  type: varchar(30)
+                  constraints:
+                    nullable: false
+              - column:
+                  name: created_at
+                  type: timestamp with time zone
+                  defaultValueComputed: now()
+                  constraints:
+                    nullable: false

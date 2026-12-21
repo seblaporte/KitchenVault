@@ -1,4 +1,4 @@
-import { Component, Inject, OnDestroy, OnInit, signal } from '@angular/core';
+import { Component, Inject, OnDestroy, OnInit, inject, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { HttpClient } from '@angular/common/http';
 import { catchError, EMPTY, interval, of, Subscription, switchMap, startWith } from 'rxjs';
@@ -6,6 +6,8 @@ import { NgIconComponent, provideIcons } from '@ng-icons/core';
 import { heroArrowPath } from '@ng-icons/heroicons/outline';
 import { BASE_PATH } from '@KitchenVault/api-client';
 import { RecipeListsSettingsComponent } from './recipe-lists-settings/recipe-lists-settings.component';
+import { ToastService } from '../shared/toast/toast.service';
+import { AiErrorCode, aiErrorLabel } from '../shared/ai-error';
 
 interface SyncRun {
   id: string;
@@ -24,11 +26,27 @@ interface PlannerVariety {
   mealCatalogSize: number;
 }
 
+interface EmbeddingIndexRun {
+  startedAt: string;
+  completedAt?: string;
+  status: 'RUNNING' | 'SUCCESS' | 'FAILED';
+  indexedRecipes?: number;
+  errorCode?: AiErrorCode | null;
+  errorMessage?: string | null;
+}
+
+interface EmbeddingIndexStatus {
+  indexedRecipes: number;
+  recipeCount: number;
+  lastRun?: EmbeddingIndexRun;
+}
+
 interface AdminStats {
   recipeCount: number;
   collectionCount: number;
   lastSuccessfulSyncAt?: string;
   plannerVariety?: PlannerVariety;
+  embeddingIndex?: EmbeddingIndexStatus;
 }
 
 @Component({
@@ -196,17 +214,39 @@ interface AdminStats {
           </button>
         </div>
 
-        @if (indexingMessage()) {
-          <div
-            class="mt-4 rounded-lg p-3 text-sm"
-            [ngClass]="{
-              'bg-emerald-50 text-emerald-800': indexingMessage()!.type === 'success',
-              'bg-red-50 text-red-700': indexingMessage()!.type === 'error'
-            }"
-            role="status"
-            aria-live="polite"
-          >
-            {{ indexingMessage()!.text }}
+        @if (stats()?.embeddingIndex; as index) {
+          <div class="mt-6 rounded-lg bg-stone-50 dark:bg-stone-800 p-4 text-sm" data-testid="embedding-index"
+               role="status" aria-live="polite">
+            <p class="text-stone-700 dark:text-stone-300">
+              <span class="font-semibold text-stone-900 dark:text-stone-100">{{ index.indexedRecipes }}</span>
+              / {{ index.recipeCount }} recettes indexées
+            </p>
+            @if (index.indexedRecipes < index.recipeCount) {
+              <p class="mt-1 text-amber-700 dark:text-amber-400">
+                Index incomplet : la recherche sémantique ignore les recettes non indexées.
+              </p>
+            }
+            @if (index.lastRun; as run) {
+              <div class="mt-3 flex items-center gap-3">
+                <span class="inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium"
+                      [ngClass]="statusClass(run.status)">
+                  {{ run.status }}
+                </span>
+                <span class="text-stone-700 dark:text-stone-300">
+                  Dernière indexation {{ formatDate(run.startedAt) }}
+                </span>
+              </div>
+              @if (run.status === 'FAILED') {
+                <p class="mt-3 text-red-600" role="alert" data-testid="embedding-index-error">
+                  {{ aiErrorLabel(run.errorCode) ?? "L’indexation a échoué." }}
+                </p>
+                @if (run.errorMessage) {
+                  <p class="mt-1 text-xs text-stone-500 dark:text-stone-400 break-all">{{ run.errorMessage }}</p>
+                }
+              }
+            } @else {
+              <p class="mt-1 text-stone-500 dark:text-stone-400">Aucune indexation enregistrée.</p>
+            }
           </div>
         }
       </section>
@@ -232,7 +272,9 @@ export class AdminComponent implements OnInit, OnDestroy {
   stats = signal<AdminStats | null>(null);
   isSyncing = signal(false);
   isIndexing = signal(false);
-  indexingMessage = signal<{ type: 'success' | 'error'; text: string } | null>(null);
+  readonly aiErrorLabel = aiErrorLabel;
+
+  private toast = inject(ToastService);
 
   private pollSubscription?: Subscription;
 
@@ -290,15 +332,19 @@ export class AdminComponent implements OnInit, OnDestroy {
   triggerIndexation(): void {
     if (this.isIndexing()) return;
     this.isIndexing.set(true);
-    this.indexingMessage.set(null);
     this.http.post(`${this.basePath}/api/v1/embeddings/index`, {}).subscribe({
       next: () => {
         this.isIndexing.set(false);
-        this.indexingMessage.set({ type: 'success', text: 'Indexation démarrée.' });
+        this.toast.show({
+          type: 'success',
+          title: 'Indexation démarrée',
+          message: 'Son résultat s\'affiche dans ce bloc dès qu\'elle est terminée.',
+        });
+        this.loadStats();
       },
       error: err => {
         this.isIndexing.set(false);
-        this.indexingMessage.set({ type: 'error', text: 'Erreur lors du déclenchement.' });
+        this.toast.show({ type: 'error', title: 'Erreur lors du déclenchement de l\'indexation' });
         console.error('Indexation trigger failed', err);
       },
     });

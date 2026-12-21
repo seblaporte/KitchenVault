@@ -1,61 +1,40 @@
-= Consolidation de la liste de courses par IA
-:description: Fonctionnement de la consolidation IA de la liste de courses (ShoppingListConsolidationAgent)
+= Consolidation de la liste de courses
+:description: Consolidation de la liste de courses : fusion et sommes en code, rangement par rayon par IA (IngredientCategorizationAgent)
 
 == Vue d'ensemble
 
-Une fois que l'utilisateur a sélectionné plusieurs recettes (issues du planning de la semaine ou ajoutées manuellement), il peut demander la consolidation : l'IA fusionne les ingrédients de toutes les recettes sélectionnées en une liste de courses unique, dé-doublonnée et catégorisée.
+Une fois que l'utilisateur a sélectionné plusieurs recettes (issues du planning de la semaine ou ajoutées manuellement), il peut demander la consolidation : les ingrédients de toutes les recettes sélectionnées sont fusionnés en une liste de courses unique, dé-doublonnée et rangée par rayon.
 
-Contrairement aux deux autres fonctionnalités IA (xref:ai-meal-planner.adoc[], xref:ai-recipe-chat.adoc[]), cet agent :
+Principe : *le code consolide, le LLM ne fait que ranger par rayon.* Les exclusions, les fusions et les sommes de quantités sont faites en code, de façon déterministe et vérifiable. Le LLM n'intervient que pour attribuer un rayon aux ingrédients encore inconnus, et son résultat est mis en cache.
 
-* n'a *pas* de mémoire de conversation (chaque consolidation est un appel isolé, sans historique) ;
-* n'utilise *pas* le RAG (il ne recherche pas de recettes, il ne fait que traiter le texte des ingrédients qu'on lui fournit) ;
-* retourne toujours un JSON structuré, jamais de texte conversationnel.
+[cols="2,1,3", options="header"]
+|===
+|Étape |Qui |Détail
 
-== L'agent : `ShoppingListConsolidationAgent`
+|Exclusion des produits de base
+|Code
+|`ai.shopping-list.basic-necessities`. Un nom de la liste est exclu tel quel ou suivi d'un qualificatif (« sucre en poudre », « poivre blanc moulu », « beurre doux »), mais pas suivi d'un complément en « de » (« farine de sarrasin », « huile de sésame » restent sur la liste).
 
-[source,java]
-----
-public interface ShoppingListConsolidationAgent {
+|Fusion des doublons
+|Code
+|Même nom une fois l'article partitif retiré (« de carottes » → « Carottes »), à la casse, aux accents et aux pluriels près.
 
-    @SystemMessage("""
-            Tu es un assistant de liste de courses pour une application culinaire française.
-            Tu reçois une liste d'ingrédients extraits de plusieurs recettes.
+|Somme des quantités
+|Code
+|Même unité normalisée : masses en grammes (`g`, `kg`), volumes en millilitres (`ml`, `cl`, `l`), sinon même libellé (« c. à soupe », « brin », sans unité). Les unités incompatibles sont juxtaposées (« 200 g + 2 ») plutôt que converties. Une fourchette (« 2-3 ») compte pour sa borne haute.
 
-            Règles obligatoires :
-            1. EXCLURE les produits de base courants toujours disponibles en cuisine
-               (sel, poivre, eau, huile, beurre, farine, sucre, vinaigre, etc.)
-               ainsi que les produits listés explicitement dans la demande.
-            2. FUSIONNER les doublons : si le même ingrédient apparaît dans plusieurs recettes,
-               retourner une seule ligne.
-               - Préférer grammes/ml sur les unités dénombrables
-                 (ex: "2 carottes" + "200g carottes" → "200g carottes")
-               - Si même unité, additionner les quantités (ex: "200g" + "300g" → "500g")
-               - Si unités incompatibles, garder la plus précise
-            3. CATÉGORISER chaque article (voir tableau ci-dessous)
-            4. Retourner UNIQUEMENT un JSON structuré conforme au schéma demandé.
-            5. Pour chaque article, renseigner sourceRecipeIds avec les identifiants de recettes
-               (indiqués entre crochets [ID: xxx] dans le prompt) dont provient l'ingrédient.
-            """)
-    @Agent(description = "Consolide la liste de courses en agrégeant, filtrant et catégorisant les ingrédients")
-    ShoppingListConsolidationResult consolidate(@UserMessage String ingredientsWithContext);
-}
-----
+|Recettes d'origine (`sourceRecipeIds`)
+|Code
+|Calculées pendant la fusion : toujours des recettes de la sélection.
 
-=== Sortie structurée
+|Rangement par rayon
+|Cache, puis LLM
+|`ingredient_category` (clé normalisée → rayon). Seuls les ingrédients absents du cache sont envoyés à `IngredientCategorizationAgent`, en une requête ; ses réponses sont mises en cache.
+|===
 
-[source,java]
-----
-record ShoppingListConsolidationResult(
-    List<ConsolidatedItem> items
-) {
-    record ConsolidatedItem(
-        String name,                  // nom de l'article en français
-        String quantity,               // "500g", "2 pièces", "1 litre"... null si inconnue
-        ShoppingCategory category,      // voir tableau des catégories
-        List<String> sourceRecipeIds    // recettes dont provient l'article, pour traçabilité
-    ) {}
-}
-----
+== L'agent : `IngredientCategorizationAgent`
+
+L'agent reçoit une liste numérotée d'articles (« 1. Œufs », « 2. Crème ») et renvoie, pour chacun, son numéro et son rayon (`IngredientCategorizationResult`). Il n'a ni mémoire ni RAG. Seuls les numéros envoyés sont pris en compte ; un article sans rayon valide tombe dans `OTHER` et n'est pas mis en cache.
 
 === Catégories
 
@@ -64,10 +43,10 @@ record ShoppingListConsolidationResult(
 |Catégorie |Contenu
 
 |`PRODUCE`   |Fruits, légumes, herbes fraîches, champignons
-|`MEAT`      |Viandes, poissons, fruits de mer, charcuterie
+|`MEAT`      |Viandes, volailles, poissons, fruits de mer, charcuterie
 |`DAIRY`     |Produits laitiers, fromages, œufs, crème
-|`BAKERY`    |Pain, viennoiseries, pâtisseries, chapelure
-|`GROCERY`   |Pâtes, riz, céréales, légumineuses, conserves, bouillons, huiles spéciales, sauces prêtes
+|`BAKERY`    |Pain, viennoiseries, pâtes à tarte, chapelure
+|`GROCERY`   |Pâtes, riz, céréales, légumineuses, conserves, bouillons, farines et huiles spéciales, sauces prêtes, chocolat
 |`FROZEN`    |Surgelés
 |`SPICES`    |Épices sèches, aromates secs, condiments, moutarde, ketchup, sauce soja
 |`OTHER`     |Tout le reste
@@ -86,27 +65,32 @@ skinparam ArrowColor #555555
 actor Utilisateur
 participant "Écran liste de courses\n(Angular)" as UI
 participant "ShoppingListService" as Svc
-participant "RecipeRepository" as Repo
-participant "ShoppingListConsolidationAgent" as AI
+participant "IngredientConsolidator" as Cons
+participant "IngredientCategoryCache" as Cache
+participant "IngredientCategorizationAgent" as AI
 database "shopping_list /\nshopping_list_item" as DB
 
 Utilisateur -> UI : "Consolider ma liste"
 UI -> Svc : consolidate()
 
+== Transaction 1 (lecture) ==
 alt aucune recette sélectionnée
-  Svc --> UI : throw EmptySelectionException
+  Svc --> UI : throw EmptySelectionException (422)
 else sélection non vide
-  Svc -> Svc : buildIngredientsText()\n"Produits de base à exclure : ..."\n+ pour chaque recette\n"Recette : X [ID: ...]"\n- ingrédient (description libre)
-  Svc -> Repo : findById(recipeId) pour chaque recette sélectionnée
-  Repo --> Svc : Recipe (groupes d'ingrédients)
-
-  Svc -> AI : consolidate(ingredientsText)
-  AI --> Svc : ShoppingListConsolidationResult { items }
-
+  Svc -> Svc : ingrédients de chaque recette\n(nom, description « 150 g »)
+  == Hors transaction ==
+  Svc -> Cons : consolidate(ingrédients)
+  Cons --> Svc : lignes { clé, nom, quantité, sourceRecipeIds }
+  Svc -> Cache : findAll(clés)
+  opt clés inconnues
+    Svc -> AI : categorize("1. Œufs\n2. Crème…")
+    AI --> Svc : { ref, category }[]
+    Svc -> Cache : saveAll(rayons appris)
+  end
+  == Transaction 2 ==
   Svc -> DB : supprime les items non "custom"\n(conserve les items ajoutés manuellement)
-  Svc -> DB : insère les nouveaux items consolidés\n(name, quantity, category, sourceRecipeIds)
+  Svc -> DB : insère les items consolidés
   Svc -> DB : marque les recettes sélectionnées comme "consolidated"
-
   Svc --> UI : ShoppingList à jour
 end
 @enduml
@@ -114,10 +98,12 @@ end
 
 Points notables :
 
-* `buildIngredientsText()` liste les ingrédients tels qu'enregistrés (le champ `description` d'`Ingredient` est une quantité en texte libre, non structurée — c'est le LLM qui en extrait et normalise la quantité) ;
-* les articles ajoutés manuellement par l'utilisateur (`custom = true`) sont préservés lors d'une re-consolidation : seuls les articles issus d'un précédent passage de l'IA sont remplacés ;
-* si l'agent ne renseigne pas `sourceRecipeIds` pour un article, le service retombe sur l'ensemble des recettes de la sélection courante.
+* les articles ajoutés manuellement par l'utilisateur (`custom = true`) sont préservés lors d'une re-consolidation : seuls les articles issus d'une consolidation précédente sont remplacés ;
+* l'appel au LLM se fait hors transaction : aucune connexion JDBC n'est tenue pendant qu'il répond ;
+* si le LLM échoue, la liste n'est pas modifiée et l'API répond `503` avec `ErrorDto.code` (ex. `AI_AUTHENTICATION_FAILED`) ; le front l'affiche dans une notification.
 
 == Configuration
 
-La liste des produits de base toujours exclus est configurable (`ai.shopping-list.basic-necessities`, voir xref:ai.adoc[]) — elle est injectée dans le prompt en plus des règles d'exclusion générales déjà données au LLM, pour permettre d'exclure des produits spécifiques au foyer (ex. déjà en stock) sans modifier le prompt.
+La liste des produits de base toujours exclus est configurable (`ai.shopping-list.basic-necessities`, voir xref:ai.adoc[]), pour exclure par exemple des produits toujours en stock dans le foyer.
+
+Le cache `ingredient_category` se vide simplement en SQL (`DELETE FROM ingredient_category`) : les rayons sont alors redemandés au LLM à la consolidation suivante.

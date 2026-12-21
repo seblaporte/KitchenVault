@@ -29,11 +29,13 @@ stop
 @enduml
 ....
 
-Toute l'implémentation vit dans `WeeklyMealPlanAgent` (le prompt), `WeeklyMealPlanService` (l'orchestration) et `WeeklyPlanSession` (l'état persisté entre deux messages).
+Toute l'implémentation vit dans `WeeklyMealPlanAgent` (le prompt), `WeeklyMealPlanService` (l'orchestration), `RecipeCandidateSelector` (le choix des recettes soumises au LLM), `PlannerIntentAgent` (la lecture du texte libre) et `WeeklyPlanSession` (l'état persisté entre deux messages).
+
+Principe directeur : *le code choisit les recettes candidates, le LLM compose la semaine et l'explique.* Planifier 14 repas dans un catalogue de quelques centaines de recettes est un problème de sélection sous contraintes ; une recherche vectorielle « top-k » sur le message de l'utilisateur renvoyait les mêmes recettes chaque semaine, puisque le message (« Génère mon menu. ») ne change pas.
 
 == L'agent : `WeeklyMealPlanAgent`
 
-Interface LangChain4J à sortie structurée, avec mémoire par session et retriever RAG (voir xref:ai.adoc[]) :
+Interface LangChain4J à sortie structurée, avec mémoire par session (voir xref:ai.adoc[]). Elle n'a *ni outil ni RAG* : les recettes qu'elle peut utiliser lui sont fournies dans le message, déjà sélectionnées par `RecipeCandidateSelector`.
 
 [source,java]
 ----
@@ -56,7 +58,7 @@ Le prompt système (en français) définit un fonctionnement en deux phases :
 |Analyse les contraintes fournies. Si une contrainte est ambiguë ou contradictoire, pose *une seule* question ciblée. Si les contraintes sont claires, passe directement à la génération sans demander de confirmation supplémentaire.
 
 |2 — Génération du menu
-|Le message contient un bloc `[Planning courant]` avec l'état de chaque créneau. Les créneaux déjà occupés sont des contraintes fixes, sauf demande explicite de changement. Les recettes disponibles sont fournies automatiquement par le RAG.
+|Le message contient un bloc `[Planning courant]` avec l'état de chaque créneau. Les créneaux déjà occupés sont des contraintes fixes, sauf demande explicite de changement. Les recettes utilisables sont listées dans le bloc `[Recettes candidates]` : le LLM ne doit rien choisir en dehors.
 |===
 
 Règles de sélection imposées par le prompt :
@@ -65,8 +67,9 @@ Règles de sélection imposées par le prompt :
 * jours d'absence → créneaux laissés vides (aucune entrée dans `mealAssignments` pour ces jours) ;
 * variété imposée sur la semaine (pas deux plats similaires consécutifs) ;
 * si la base de recettes est insuffisante pour couvrir tous les créneaux, l'assistant doit le signaler explicitement dans sa réponse plutôt que d'inventer une recette ;
-* les recettes annotées `[Liste : recette favorite — source fiable]` sont à privilégier comme valeur sûre, celles annotées `[Liste : recette à découvrir]` sont de bonnes candidates pour varier le menu (sans quota imposé) ;
-* les recettes de la liste « à exclure » de l'utilisateur ne sont *jamais* présentées dans le contexte fourni au LLM — il ne peut donc structurellement pas les proposer (voir <<Listes de recettes et retrieval role-aware>>).
+* une même recette n'apparaît qu'une fois dans la semaine ;
+* annotations des candidates : `[favorite]` (valeur sûre), `[à découvrir]` (pour varier), `[de saison : …]`, `[correspond à l'envie]` (proche de ce que l'utilisateur a demandé), `[déjà cuisinée récemment]` (dernier recours) ;
+* les recettes de la liste « à exclure » ne sont *jamais* candidates : le LLM ne peut structurellement pas les proposer (voir <<selection-des-candidates>>).
 
 Le prompt distingue également 4 comportements selon l'état de la conversation :
 
@@ -101,83 +104,77 @@ record WeeklyPlanAgentResult(
 
 Le LLM ne modifie jamais la base de données lui-même : il retourne cet objet, et c'est `WeeklyMealPlanService` qui décide, en fonction de l'état de la session, d'appliquer directement les `mealAssignments` ou de les mettre en attente de confirmation.
 
-[[listes-de-recettes-et-retrieval-role-aware]]
-== Listes de recettes et retrieval role-aware
+[[selection-des-candidates]]
+== Sélection des recettes candidates : `RecipeCandidateSelector`
 
-L'utilisateur peut classer ses recettes dans 3 listes à rôle fixe (`RecipeListRole` : `FAVORITES`, `DISCOVERY`, `REJECTED`), chacune optionnellement rattachée à une vraie collection Cookidoo via `RecipeListSettings` (table `recipe_list_settings`). Ces listes sont gérées par `RecipeListService` et alimentées en pratique par le bilan hebdomadaire (vote sur les recettes « à découvrir » planifiées dans la semaine) ainsi que par l'administration des recettes — ce mécanisme de gestion des listes n'est pas détaillé ici, seule son utilisation par le planificateur IA l'est.
+À chaque message, `WeeklyMealPlanService` demande au sélecteur une liste bornée de recettes (`ai.planner.candidate-count` = 40 pour la génération initiale, `modification-candidate-count` = 20 ensuite), injectée dans le prompt sous forme de lignes compactes (`RecipeCandidateFormatter`) :
 
-Ces listes influencent directement ce que le planificateur peut proposer, *au niveau de la récupération vectorielle elle-même* — pas en les décrivant en texte dans le prompt. C'est un choix délibéré : la taille de ces listes est arbitraire (contrôlée par l'utilisateur) et les dumper en texte dans le message enrichi ferait grossir le prompt sans borne, jusqu'à dépasser la fenêtre de contexte du modèle d'embedding.
+----
+- id: 3f2a… | Gratin de poireaux | 45 min | facile | catégories : Plat principal - Végétarien | ingrédients : poireaux, crème… | [à découvrir], [de saison : poireau]
+----
 
-`AiConfig` construit pour `WeeklyMealPlanAgent` un `RetrievalAugmentor` dédié (et non le bean `EmbeddingStoreContentRetriever` partagé utilisé par le chat de suggestion), combinant deux mécanismes :
+=== Filtres stricts
 
-[plantuml]
-....
-@startuml
-!theme plain
-skinparam backgroundColor #FAFAFA
-skinparam defaultFontSize 12
-skinparam ArrowColor #555555
+Une recette écartée ici n'est *jamais* proposée, quelle que soit la demande :
 
-participant "WeeklyMealPlanAgent" as AI
-participant "RetrievalAugmentor\n(queryTransformer)" as QT
-participant "RoleAwareRecipeContentRetriever" as RAG
-participant "RecipeListService" as RLS
-database "pgvector\nrecipe_embedding_store" as PG
+* liste « à exclure » de l'utilisateur (`RecipeListRole.REJECTED`) ;
+* recettes déjà présentes dans la semaine (pas de doublon) ;
+* recettes qui ne sont pas des plats : aucune catégorie ne commence par un préfixe de `ai.planner.meal-category-prefixes` (pâtisseries, apéritifs, pains, petits-déjeuners… sont ainsi écartés ; une recette sans catégorie est conservée) ;
+* recettes mentionnant un ingrédient refusé, dans leur nom, une catégorie ou un ingrédient. La comparaison (`IngredientMatcher`) ignore casse, accents, ligatures et pluriels simples : « boeuf » reconnaît « de bœuf haché », « poisson » reconnaît la catégorie « Plat principal - Poissons et fruits de mer » ;
+* recettes dépassant une durée maximale exigée pour tous les repas (une recette sans durée connue est conservée).
 
-AI -> QT : query = message enrichi complet\n([Contexte session] + [Planning courant] + ... + [Message utilisateur])
-QT -> QT : tronque tout ce qui précède\nle marqueur "[Message utilisateur]\\n"
-QT -> RAG : retrieve(query = texte libre uniquement)
+=== Paliers de rotation
 
-RAG -> RLS : getRejectedRecipeIds()
-RLS --> RAG : Set<recipeId> (liste "à exclure")
-RAG -> PG : search(embedding, maxResults=10, minScore=0.6,\nfiltre metadata: recipeId NOT IN rejectedIds)
-PG --> RAG : recettes générales (jamais de "rejetées")
+Les recettes restantes sont réparties en trois paliers, consommés dans l'ordre jusqu'à atteindre le nombre demandé :
 
-RAG -> RLS : getFavoriteRecipeIds()
-RLS --> RAG : Set<recipeId>
-RAG -> PG : search(embedding, maxResults=10, minScore=0.0,\nfiltre metadata: recipeId IN favoriteIds \\ rejectedIds)
-PG --> RAG : recettes favorites
-RAG -> RAG : tag "[Liste : recette favorite — source fiable]"
+. *fraîches* : non planifiées dans la fenêtre de rotation (`ai.planner.rotation-days` = 28 jours avant *et* après la semaine planifiée — favoris compris) et pas encore proposées dans la conversation ;
+. *récentes* : planifiées dans la fenêtre — annotées `[déjà cuisinée récemment]` ;
+. *déjà proposées* dans la conversation (`WeeklyPlanSession.proposedRecipeIds`) — dernier recours, ce qui garantit que « Proposer autre chose » propose réellement autre chose.
 
-RAG -> RLS : getDiscoveryRecipeIds()
-RLS --> RAG : Set<recipeId>
-RAG -> PG : search(embedding, maxResults=10, minScore=0.0,\nfiltre metadata: recipeId IN discoveryIds \\ rejectedIds)
-PG --> RAG : recettes à découvrir
-RAG -> RAG : tag "[Liste : recette à découvrir]"
+=== Tirage pondéré
 
-RAG --> QT : fusion dé-dupliquée par recipeId\n(un tag de rôle écrase le texte générique)
-QT --> AI : contexte RAG injecté dans le prompt
-@enduml
-....
+Dans le palier frais, des quotas réservent d'abord une part des candidates aux recettes « à découvrir » (`discovery-quota`, 15 %) puis aux favorites (`favorite-quota`, 20 %), dans la limite des recettes disponibles. Le reste est un tirage aléatoire pondéré sans remise (Efraimidis–Spirakis, `WeightedSampling`) :
 
-Deux points notables :
+----
+poids = rôle (favorite 2.0, à découvrir 1.5, autre 1.0)
+      × saison (1.5 si la recette contient un légume de saison sous forme fraîche)
+      × (1 + 3.0 × bonus sémantique)
+----
 
-* *Anti-dépassement de contexte d'embedding* : le `queryTransformer` ne fait jamais embedder le message enrichi complet (qui contient le planning des 7 jours et peut être long) — seul le texte après le marqueur `WeeklyMealPlanService.USER_MESSAGE_MARKER` (`"[Message utilisateur]\n"`) sert de requête de recherche. C'est le correctif apporté après un incident de dépassement de contexte du modèle d'embedding lorsque le prompt entier (avec les anciennes listes de recettes dumpées en texte) était utilisé comme requête.
-* *Exclusion stricte des recettes rejetées* : le filtre `recipeId NOT IN rejectedIds` s'applique au niveau de la recherche vectorielle elle-même (`MetadataFilterBuilder`), pas en post-traitement — une recette « à exclure » n'apparaît donc jamais dans le contexte transmis au LLM, quelle que soit la requête.
+* *Saison* : table `seasonal_vegetable` pour le mois du milieu de la semaine ; les légumes disponibles toute l'année (carotte) sont ignorés, de même que les formes transformées (concentré, conserve, séché, surgelé, sauce…).
+* *Bonus sémantique* : si l'utilisateur a exprimé une envie, une recherche pgvector (`semantic-pool-size` = 30 recettes) donne à chaque résultat un bonus de 1 à 0 selon son rang. Le rang plutôt que le score brut, car les scores cosinus sont tassés. En cas d'échec du modèle d'embedding, la planification continue sans bonus.
 
-=== Garde-fou côté serveur (défense en profondeur)
+Une recette mieux classée a plus de chances d'être retenue, sans jamais monopoliser les propositions d'une semaine sur l'autre. L'ordre final des candidates fraîches est mélangé pour éviter un biais de position chez le LLM.
 
-Le filtrage au niveau du RAG rend la proposition d'une recette rejetée structurellement impossible, mais `WeeklyMealPlanService.processChat()` applique un second filtre déterministe, indépendant du LLM, sur les `mealAssignments` reçus avant toute écriture en base :
+[[intention]]
+== Lecture du texte libre : `PlannerIntentAgent`
+
+Les remarques libres du formulaire et les messages de la conversation sont traduits en contraintes structurées par un appel LLM court, sans mémoire, à température 0 :
 
 [source,java]
 ----
-Set<String> rejectedRecipeIds = recipeListService.getRejectedRecipeIds();
-assignments = assignments.stream()
-        .filter(a -> !rejectedRecipeIds.contains(a.recipeId()))
-        .toList();
+record PlannerIntent(
+    String desire,                    // envie reformulée en mots-clés → recherche sémantique
+    List<String> excludedIngredients, // refus explicites ; "végétarien" → viande, poisson, poulet…
+    Integer maxTotalMinutes           // seulement si la durée vaut pour TOUS les repas
+) {}
 ----
 
-Si des assignations sont exclues par ce garde-fou (cas résiduel, par exemple une recette rejetée *après* la génération d'une réponse déjà en cours), un avertissement est ajouté à `reply` :
+* Les remarques du formulaire sont analysées *une fois* et stockées avec les contraintes de la session.
+* Chaque message libre est analysé à son tour ; les messages émis par l'interface (« Génère mon menu. », `CONFIRM`, `REJECT`) ne déclenchent pas d'appel.
+* Une envie ne vaut que pour le tour courant ; un refus ou une durée maximale exprimés en cours de conversation sont *persistés* pour la suite de la session.
+* Un échec de l'extraction n'interrompt jamais la planification : sans intention, les remarques brutes alimentent la recherche sémantique. `ai.planner.intent-extraction-enabled` permet de la désactiver.
 
-----
-⚠️ 2 recette(s) exclue(s) automatiquement (liste « Recettes à éviter »).
-----
+=== Garde-fous sur la sortie du LLM
 
-Le libellé de la liste (`« Recettes à éviter »` dans cet exemple) provient de `RecipeListSettings.displayLabel`, personnalisable par l'utilisateur.
+Avant toute écriture, `WeeklyMealPlanService` filtre les `mealAssignments`, indépendamment du LLM :
+
+* recette de la liste « à exclure » → exclue, avec l'avertissement `⚠️ N recette(s) exclue(s) automatiquement (liste « … »).` (libellé issu de `RecipeListSettings.displayLabel`) ;
+* `validateAssignments()` : identifiant qui n'était pas candidat à ce tour ni déjà dans la semaine (recette inventée ou recopiée d'un ancien message), recette en double, créneau en double, date hors de la semaine ou type de repas invalide → ignoré, avec l'avertissement `⚠️ N proposition(s) ignorée(s) : …`. Le nom de recette enregistré est celui de la base, jamais celui écrit par le LLM.
 
 == État de session : `WeeklyPlanSession`
 
-Chaque conversation de planification a une session persistée en base (table `weekly_plan_session`), qui porte deux informations clés : si la génération initiale a déjà eu lieu, et les modifications en attente de confirmation.
+Chaque conversation de planification a une session persistée en base (table `weekly_plan_session`). Elle porte : si la génération initiale a déjà eu lieu, les modifications en attente de confirmation, les recettes déjà proposées (exclues des tirages suivants) et les contraintes saisies au lancement (le front ne les envoie qu'au premier message).
 
 [source,sql]
 ----
@@ -186,6 +183,8 @@ CREATE TABLE weekly_plan_session (
     week_start      date         NOT NULL,
     initial_done    boolean      NOT NULL DEFAULT false,
     pending_changes jsonb,                          -- liste de {date, mealType, recipeId, recipeName}
+    proposed_recipe_ids jsonb,                      -- recettes déjà proposées dans la conversation
+    constraints     jsonb,                          -- contraintes du formulaire + intention extraite
     created_at      timestamptz  NOT NULL DEFAULT NOW(),
     last_active_at  timestamptz  NOT NULL DEFAULT NOW()
 );
@@ -238,6 +237,8 @@ participant "ChatDelegate" as HTTP
 participant "WeeklyMealPlanService" as Svc
 participant "WeeklyPlanSession\n(repository)" as Sess
 participant "MealPlanService" as Plan
+participant "PlannerIntentAgent" as Intent
+participant "RecipeCandidateSelector" as Sel
 participant "WeeklyMealPlanAgent" as AI
 database "weekly_plan_session /\nmeal_plan_entry" as DB
 
@@ -248,10 +249,16 @@ alt aucune recette en base
   Svc --> HTTP : throw EmptyRecipeBaseException
   HTTP --> Utilisateur : 422 Unprocessable Entity
 else base non vide
-  Svc -> Sess : findById(sessionId) ou création
+  Svc -> Sess : findById(sessionId) ou création\n(+ contraintes persistées au 1er message)
+  opt texte libre (remarques au 1er message, ou message non-commande)
+    Svc -> Intent : extract(texte)
+    Intent --> Svc : PlannerIntent {desire, excludedIngredients, maxTotalMinutes}
+  end
   Svc -> Plan : getWeekPlan(weekStart)
   Plan --> Svc : List<MealPlanEntry>
-  Svc -> Svc : buildEnrichedMessage()\n[Contexte session] + [Planning courant]\n+ [Contraintes initiales]? + [Message utilisateur]
+  Svc -> Sel : select(CandidateRequest)
+  Sel --> Svc : List<RecipeCandidate>
+  Svc -> Svc : buildEnrichedMessage()\n[Contexte session] + [Planning courant]\n+ [Contraintes de la semaine]? + [Recettes candidates]\n+ [Message utilisateur]
   Svc -> AI : chat(sessionId, enrichedMessage)
   AI --> Svc : WeeklyPlanAgentResult
 
@@ -262,7 +269,8 @@ else base non vide
     Svc -> Sess : pending_changes = null
   end
 
-  Svc -> Svc : filtre les mealAssignments contenant\nun recipeId de la liste "rejetées"\n(garde-fou, indépendant du LLM)
+  Svc -> Svc : filtre les mealAssignments "rejetées"\npuis validateAssignments()\n(candidates du tour, doublons, dates)
+  Svc -> Sess : proposed_recipe_ids += recettes proposées
 
   alt mealAssignments non vide ET !initialDone
     Svc -> Plan : upsertEntry(...) pour chaque assignment
@@ -271,8 +279,8 @@ else base non vide
     Svc -> Sess : pending_changes = JSON(assignments)
   end
 
-  opt recettes exclues par le garde-fou
-    Svc -> Svc : reply += avertissement\n"N recette(s) exclue(s) automatiquement..."
+  opt recettes exclues ou propositions ignorées
+    Svc -> Svc : reply += avertissement(s)
   end
 
   Svc --> HTTP : WeeklyPlanChatResponse\n{ reply, proposedChanges?, quickActions? }
@@ -296,17 +304,22 @@ MONDAY 2026-08-31 | Déjeuner: Salade de quinoa (id: 7f1e...) | Dîner: (vide)
 TUESDAY 2026-09-01 | Déjeuner: (vide) | Dîner: Curry de légumes (id: 9a2b...)
 ... (7 jours)
 
-[Contraintes initiales]          ← uniquement présent au tout premier appel
+[Contraintes de la semaine]      ← relues depuis la session à chaque tour
 Jours d'absence : SATURDAY
 Ingrédients prioritaires : courgette, tomate
 Jours sans four : MONDAY, WEDNESDAY
 Remarques : pas de poisson
 
+[Recettes candidates]
+- id: 3f2a… | Gratin de poireaux | 45 min | facile | catégories : … | ingrédients : … | [de saison : poireau]
+- id: 8c41… | Wok de poulet | 25 min | … | [favorite], [correspond à l'envie]
+... (20 à 40 lignes)
+
 [Message utilisateur]
 Change le dîner de mardi, je n'aime pas le curry
 ----
 
-Les recettes disponibles ne sont *pas* listées ici — pas plus que les listes favoris/à découvrir/à exclure de l'utilisateur : elles sont injectées séparément et automatiquement par le retriever RAG role-aware (<<Listes de recettes et retrieval role-aware>>), qui ne recherche que sur le texte suivant `[Message utilisateur]`, jamais sur le bloc `[Planning courant]` ni sur le reste du contexte.
+Les listes favoris / à découvrir / à exclure ne sont jamais déversées en entier : elles n'agissent qu'à travers le tirage borné des candidates (<<selection-des-candidates>>), dont la taille ne dépend pas de celle des listes.
 
 == Contrat REST
 

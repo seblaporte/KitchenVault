@@ -1174,6 +1174,31 @@ components:
           type: string
           format: date-time
           nullable: true
+        plannerVariety:
+          $ref: "#/components/schemas/PlannerVarietyDto"
+
+    PlannerVarietyDto:
+      type: object
+      description: >
+        Variété des repas planifiés sur une fenêtre glissante se terminant aujourd'hui. Sert à
+        vérifier que le planificateur fait tourner le catalogue au lieu de reproposer les mêmes recettes.
+      required: [windowDays, plannedMeals, distinctRecipes, mealCatalogSize]
+      properties:
+        windowDays:
+          type: integer
+          description: Taille de la fenêtre en jours
+        plannedMeals:
+          type: integer
+          format: int64
+          description: Nombre de repas planifiés dans la fenêtre
+        distinctRecipes:
+          type: integer
+          format: int64
+          description: Nombre de recettes différentes parmi ces repas
+        mealCatalogSize:
+          type: integer
+          format: int64
+          description: Nombre de recettes du catalogue servables en plat (hors desserts, apéritifs…)
 
     # ── Recettes ───────────────────────────────────────────────────────────────
 

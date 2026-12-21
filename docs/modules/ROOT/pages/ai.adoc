@@ -11,13 +11,13 @@ KitchenVault intègre trois fonctionnalités IA indépendantes, chacune pilotée
 
 |Planification hebdomadaire
 |Génère et ajuste le menu de la semaine (déjeuners/dîners) à partir de contraintes en langage naturel — voir xref:ai-meal-planner.adoc[]
-|Oui
+|Non : candidates choisies en code (`RecipeCandidateSelector`), + extraction d'intention (`PlannerIntentAgent`)
 |Oui (40 messages)
 |`POST /api/v1/chat/meal-plan-week`
 
 |Suggestion de recettes
 |Chat libre pour trouver une recette par recherche sémantique — voir xref:ai-recipe-chat.adoc[]
-|Oui
+|Oui (`DiversifiedRecipeContentRetriever`)
 |Oui (20 messages)
 |`POST /api/v1/chat/recipe`
 
@@ -56,11 +56,13 @@ package "Spring Boot" {
   component "RecipeListService" as RLS
 
   component "WeeklyMealPlanAgent" as A1
+  component "PlannerIntentAgent" as A0
   component "RecipeSuggestionAgent" as A2
   component "ShoppingListConsolidationAgent" as A3
 
   component "AiConfig\n(beans LangChain4J)" as Cfg
-  component "RoleAwareRecipeContentRetriever" as RoleRAG
+  component "RecipeCandidateSelector" as Sel
+  component "DiversifiedRecipeContentRetriever" as DivRAG
   component "RecipeEmbeddingService" as Emb
   component "PostgresChatMemoryStore" as Mem
 }
@@ -83,6 +85,8 @@ UI --> EmbD : POST /embeddings/index
 
 ChatD --> WMPS
 ChatD --> A2
+WMPS --> A0 : texte libre →\nenvie, refus, durée max
+WMPS --> Sel : candidates du tour
 WMPS --> A1
 SLS --> A3
 
@@ -95,11 +99,12 @@ Cfg --> Embed : EmbeddingModel
 A1 --> Mem : mémoire (40 msg)
 A2 --> Mem : mémoire (20 msg)
 Mem --> PG2
-A1 --> RoleRAG : RAG (retrievalAugmentor)
-RoleRAG --> RLS : listes de recettes
+Sel --> RLS : listes de recettes
 RLS --> PG4
-RoleRAG --> PG1
-A2 --> PG1 : RAG (contentRetriever\npartagé, non filtré)
+Sel --> PG1 : bonus sémantique
+A2 --> DivRAG : RAG (contentRetriever)
+DivRAG --> PG1
+DivRAG --> RLS : exclut les rejetées,\nfavorise les favorites
 
 WMPS --> RLS : filtre "rejetées"\n(garde-fou)
 
@@ -119,7 +124,7 @@ WMPS --> PG3 : session / pendingChanges
 
 == Recherche sémantique (RAG) et embeddings
 
-La planification hebdomadaire et le chat de suggestion de recettes s'appuient tous les deux sur la recherche sémantique : à chaque appel, LangChain4J injecte automatiquement dans le contexte du LLM les recettes les plus proches sémantiquement du message de l'utilisateur, sans que l'agent ait besoin d'appeler un outil de recherche. L'indexation ci-dessous est commune aux deux ; le mécanisme de récupération diffère en revanche entre les deux agents (voir <<Recherche>>).
+Le chat de suggestion de recettes est un RAG classique : à chaque appel, LangChain4J injecte dans le contexte du LLM des recettes proches du message de l'utilisateur. Le planificateur hebdomadaire n'utilise *pas* de RAG : il se sert de la même recherche vectorielle uniquement comme *bonus* dans un tirage de candidates fait en code (voir xref:ai-meal-planner.adoc#selection-des-candidates[Sélection des recettes candidates]). L'indexation ci-dessous est commune aux deux.
 
 === Indexation
 
@@ -142,7 +147,7 @@ database "pgvector\nrecipe_embedding_store" as PG
 Trigger -> Svc : indexAllRecipes() [@Async]
 Svc -> Repo : findAll()
 Repo --> Svc : List<Recipe>
-Svc -> Svc : toTextSegment(recipe) pour chaque recette
+Svc -> Svc : RecipeEmbeddingText.of(recipe)\n+ métadonnée recipeId, pour chaque recette
 
 loop par lots de 25 segments
   Svc -> Embed : embedAll(chunk)
@@ -159,24 +164,25 @@ Déclenchement de l'indexation :
 * automatiquement après chaque synchronisation Cookidoo réussie (`SyncService`, sync manuelle ou planifiée) ;
 * manuellement via `POST /api/v1/embeddings/index` (202 Accepted, exécution asynchrone) — utile après un changement de modèle d'embedding ou une migration de schéma, indépendamment d'une sync Cookidoo.
 
-Chaque recette est convertie en un `TextSegment` texte, par exemple :
+Chaque recette est convertie (`RecipeEmbeddingText`) en un texte qui la décrit avec les mots qu'emploie l'utilisateur, par exemple :
 
 ----
-ID: 3f2a1c9e-... Recette: Gratin dauphinois. Difficulté: easy. Temps total: 75 min.
-Ingrédients: pomme de terre, crème, gruyère, ail, muscade. Ustensiles: Four, Plat à gratin.
-Valeurs nutritionnelles: Pour 100 g (portion) – energy: 180.0 kcal, protein: 4.2 g, fat: 12.0 g.
+Gratin de poireaux. Type de plat : Plat principal - Végétarien. Ingrédients : poireaux, crème liquide,
+emmental râpé. Prêt en 45 min, difficulté facile. Plat léger, riche en fibres.
 ----
 
-L'identifiant de la recette (`ID:`) est inclus dans le texte lui-même (pas seulement en métadonnée) car c'est ce que les agents utilisent pour retrouver l'UUID exact d'une recette suggérée par le LLM.
+* Les ingrédients sont nettoyés (« de pousses d'épinards, lavées » → « pousses d'épinards ») et limités à 15.
+* Les valeurs nutritionnelles par portion sont traduites en qualificatifs (« plat léger » < 400 kcal, « plat copieux » > 700 kcal, « riche en protéines » ≥ 25 g, « riche en fibres » ≥ 8 g) : un modèle d'embedding représente mal une série de nombres.
+* L'identifiant de la recette n'est *pas* dans le texte indexé — il dégradait la similarité. Il est porté par la métadonnée `recipeId`, et le retriever du chat le réinjecte (`ID: …`) dans le contenu présenté au LLM.
+
+IMPORTANT: Tout changement de ce texte impose de réindexer (`POST /api/v1/embeddings/index`, ou une synchronisation Cookidoo).
 
 === Recherche
 
-Les deux agents RAG n'utilisent *pas* le même mécanisme de récupération :
+* `RecipeSuggestionAgent` utilise `DiversifiedRecipeContentRetriever` : recherche des 30 recettes les plus proches (liste « à exclure » filtrée au niveau de pgvector), puis tirage de 8 d'entre elles avec un poids `exp(-rang / 5)` (×1.5 pour une favorite). Les plus pertinentes restent très majoritaires, mais une même question n'obtient pas toujours exactement les mêmes réponses. Les favorites sont annotées `[Recette favorite]`.
+* `RecipeCandidateSelector` (planificateur) interroge pgvector sur l'envie exprimée et transforme le rang de chaque résultat en bonus de tirage — voir xref:ai-meal-planner.adoc#selection-des-candidates[la page du planificateur].
 
-* `RecipeSuggestionAgent` utilise le bean partagé `EmbeddingStoreContentRetriever` (`maxResults=10`, `minScore=0.6`) directement via `.contentRetriever(...)` — recherche vectorielle simple, sans filtrage.
-* `WeeklyMealPlanAgent` utilise un `RetrievalAugmentor` dédié construit autour de `RoleAwareRecipeContentRetriever`, qui croise la recherche vectorielle avec les xref:ai-meal-planner.adoc#listes-de-recettes-et-retrieval-role-aware[listes de recettes de l'utilisateur] (favoris / à découvrir / à exclure) — voir le détail sur la page du planificateur.
-
-Dans les deux cas, le LLM reçoit les recettes pertinentes injectées automatiquement dans son contexte, sans avoir à les demander explicitement via un outil.
+Un pur « top-k » de similarité est volontairement évité partout : il renvoie toujours les mêmes recettes pour des demandes semblables.
 
 === Schéma de la table d'embeddings
 
@@ -289,7 +295,30 @@ ai:
 
 Le LLM de chat et le modèle d'embedding partagent la *même* variable d'environnement `OVH_AI_ENDPOINTS_ACCESS_TOKEN` et la même URL de base OVH AI Endpoints — seuls les `model-name` diffèrent.
 
-Le planificateur hebdomadaire utilise un `ChatModel` distinct (`temperature=0.3`, pour un menu plus varié) de celui du chat de suggestion et de la consolidation de liste de courses (`temperature=0.0`, pour des réponses déterministes), bien que les deux pointent vers le même modèle `gpt-oss-120b`.
+Le planificateur hebdomadaire utilise un `ChatModel` distinct (`temperature=0.3`) de celui du chat de suggestion, de l'extraction d'intention et de la consolidation de liste de courses (`temperature=0.0`, pour des réponses déterministes), bien que les deux pointent vers le même modèle `gpt-oss-120b`. La variété des menus ne repose pas sur la température : elle vient du tirage des candidates.
+
+Réglages du planificateur (`ai.planner`) :
+
+[source,yaml]
+----
+ai:
+  planner:
+    rotation-days: 28                 # fenêtre (avant et après la semaine) d'exclusion des recettes déjà planifiées
+    candidate-count: 40               # candidates pour une génération initiale
+    modification-candidate-count: 20  # candidates pour une modification
+    favorite-weight: 2.0
+    discovery-weight: 1.5
+    semantic-weight: 3.0              # bonus maximal d'une recette proche de l'envie
+    semantic-pool-size: 30
+    seasonal-weight: 1.5
+    favorite-quota: 0.2               # part minimale réservée aux favorites
+    discovery-quota: 0.15             # part minimale réservée aux recettes à découvrir
+    intent-extraction-enabled: true
+    meal-category-prefixes: ["Plat principal", "Pâtes et riz", "Quiches, pizzas et cakes",
+                             "Soupes", "Entrées et salades", "Menus"]
+----
+
+La variété obtenue est mesurée sur l'écran d'administration (carte « Variété des menus » : recettes distinctes et part du catalogue de plats couverte sur 8 semaines glissantes, `AdminStatsDto.plannerVariety`).
 
 == Nettoyage des sessions
 
@@ -307,6 +336,6 @@ purgeExpiredSessions()
 
 == Pour aller plus loin
 
-* xref:ai-meal-planner.adoc[Planification hebdomadaire] — la fonctionnalité principale : agent, retrieval role-aware sur les listes de recettes, machine d'état des modifications en attente, flux complet.
+* xref:ai-meal-planner.adoc[Planification hebdomadaire] — la fonctionnalité principale : sélection des candidates, extraction d'intention, garde-fous, machine d'état des modifications en attente, flux complet.
 * xref:ai-recipe-chat.adoc[Suggestion de recettes] — chat libre de recherche de recette.
 * xref:ai-shopping-list.adoc[Liste de courses] — consolidation IA des ingrédients.

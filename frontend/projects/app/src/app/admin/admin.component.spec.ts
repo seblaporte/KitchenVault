@@ -1,6 +1,7 @@
 import { TestBed, discardPeriodicTasks, fakeAsync, tick } from '@angular/core/testing';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { provideHttpClient } from '@angular/common/http';
+import { BASE_PATH } from '@KitchenVault/api-client';
 import { AdminComponent } from './admin.component';
 
 const API = 'http://localhost:8080';
@@ -19,7 +20,7 @@ const mockSyncSuccess = {
 function setupTest() {
   TestBed.configureTestingModule({
     imports: [AdminComponent],
-    providers: [provideHttpClient(), provideHttpClientTesting()],
+    providers: [provideHttpClient(), provideHttpClientTesting(), { provide: BASE_PATH, useValue: API }],
   });
   const fixture = TestBed.createComponent(AdminComponent);
   const component = fixture.componentInstance;
@@ -52,6 +53,47 @@ describe('AdminComponent', () => {
     expect(compiled.textContent).toContain('5');
     discardPeriodicTasks();
   }));
+
+  it('should display planner variety over the window', fakeAsync(() => {
+    const { fixture, httpMock } = setupTest();
+    fixture.detectChanges();
+    httpMock.expectOne(`${API}/api/v1/admin/stats`).flush({
+      ...mockStats,
+      plannerVariety: { windowDays: 56, plannedMeals: 80, distinctRecipes: 52, mealCatalogSize: 320 },
+    });
+    httpMock.expectOne(`${API}/api/v1/sync/latest`).flush(mockSyncSuccess);
+    httpMock.match(`${API}/api/v1/admin/stats`);
+    fixture.detectChanges();
+
+    const card: HTMLElement = fixture.nativeElement.querySelector('[data-testid="planner-variety"]');
+    expect(card.textContent).toContain('52');
+    expect(card.textContent).toContain('recettes différentes');
+    expect(card.textContent).toContain('80 repas sur 8 semaines');
+    expect(card.textContent).toContain('16 % du catalogue de plats');
+    discardPeriodicTasks();
+  }));
+
+  it('should say when no meal was planned in the window', fakeAsync(() => {
+    const { fixture, httpMock } = setupTest();
+    fixture.detectChanges();
+    httpMock.expectOne(`${API}/api/v1/admin/stats`).flush({
+      ...mockStats,
+      plannerVariety: { windowDays: 56, plannedMeals: 0, distinctRecipes: 0, mealCatalogSize: 320 },
+    });
+    httpMock.expectOne(`${API}/api/v1/sync/latest`).flush(mockSyncSuccess);
+    httpMock.match(`${API}/api/v1/admin/stats`);
+    fixture.detectChanges();
+
+    const card: HTMLElement = fixture.nativeElement.querySelector('[data-testid="planner-variety"]');
+    expect(card.textContent).toContain('Aucun repas planifié sur 8 semaines');
+    discardPeriodicTasks();
+  }));
+
+  it('catalogCoverage should round and guard against an empty catalog', () => {
+    const { component } = setupTest();
+    expect(component.catalogCoverage({ windowDays: 56, plannedMeals: 10, distinctRecipes: 1, mealCatalogSize: 3 })).toBe(33);
+    expect(component.catalogCoverage({ windowDays: 56, plannedMeals: 0, distinctRecipes: 0, mealCatalogSize: 0 })).toBe(0);
+  });
 
   it('should show RUNNING status badge when sync is running', fakeAsync(() => {
     const { fixture, httpMock } = setupTest();

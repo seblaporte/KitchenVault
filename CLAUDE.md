@@ -186,6 +186,12 @@ The agent has **no tools and no RAG retriever**. Candidate recipes are chosen in
 
 Refused ingredients and time limits stated mid-conversation are persisted in the session's constraints (`intent`); a desire only drives the current turn.
 
+### Other AI features
+
+- **Recipe suggestion chat** (`RecipeSuggestionAgent`) uses `DiversifiedRecipeContentRetriever`: top 30 from pgvector (rejected filtered), then 8 drawn with weight `exp(-rank/5)` (×1.5 favorites). It prefixes `ID: …` to each content because the ID is no longer in the indexed text.
+- **Embedding text** is built by `RecipeEmbeddingText` (name, categories, cleaned ingredients, time, qualitative nutrition labels — no ID, no raw numbers). Changing it requires a re-index (`POST /api/v1/embeddings/index` or a Cookidoo sync).
+- **Variety metric**: `StatsService.plannerVariety()` → `AdminStatsDto.plannerVariety` (8-week window, distinct recipes vs meal catalog), shown on the admin page.
+
 ### Key pitfalls
 
 **`@Transactional` on `@Tool` classes breaks LangChain4J scanning.** Spring wraps transactional beans in CGLIB proxies; langchain4j scans the proxy class and doesn't find `@Tool` annotations. Fix: remove `@Transactional` from tool classes — the calling service's transaction propagates.

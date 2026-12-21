@@ -108,7 +108,12 @@ public class RecipeCandidateSelector {
 
         Set<String> neverIds = new HashSet<>(recipeListService.getRejectedRecipeIds());
         neverIds.addAll(request.excludedIds());
-        List<IngredientMatcher> refused = request.excludedIngredients().stream().map(IngredientMatcher::of).toList();
+        // "porc" must also rule out chorizo, bacon, ham… — see IngredientFamilies.
+        List<IngredientMatcher> refused = request.excludedIngredients().stream()
+                .flatMap(term -> IngredientFamilies.expand(term).stream())
+                .distinct()
+                .map(IngredientMatcher::of)
+                .toList();
         profiles.values().stream()
                 .filter(p -> !p.isMeal(properties.mealCategoryPrefixes())
                         || !p.fitsWithin(request.maxTotalMinutes())

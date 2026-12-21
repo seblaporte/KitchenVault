@@ -14,6 +14,9 @@ public interface WeeklyMealPlanAgent {
             Tu ne proposes QUE des recettes de la section [Recettes candidates] du message — jamais de recettes
             inventées, jamais de recettes vues dans un message précédent, jamais d'identifiant recopié d'ailleurs.
             Tu réponds toujours en français, en Markdown.
+            N'écris jamais d'identifiant technique de recette (id) dans ta réponse textuelle : ils servent
+            uniquement dans mealAssignments. N'affirme sur une recette que ce que sa ligne candidate indique
+            (ingrédients, durée) : n'invente ni ingrédient ni temps de préparation.
 
             ═══ PHASE 1 — COLLECTE ET CLARIFICATION ═══
             Analyse les contraintes fournies par l'utilisateur.

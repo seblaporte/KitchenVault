@@ -48,6 +48,14 @@ class RecipeRepositoryIT {
     }
 
     @Test
+    void findAllIds_returnsEveryRecipeId() {
+        recipeRepository.save(makeRecipe("r-1", "Tarte aux pommes"));
+        recipeRepository.save(makeRecipe("r-2", "Soupe de légumes"));
+
+        assertThat(recipeRepository.findAllIds()).containsExactlyInAnyOrder("r-1", "r-2");
+    }
+
+    @Test
     void findByNameContainingIgnoreCase_matchesCaseInsensitive() {
         recipeRepository.save(makeRecipe("r-1", "Tarte aux pommes"));
         recipeRepository.save(makeRecipe("r-2", "Soupe de légumes"));

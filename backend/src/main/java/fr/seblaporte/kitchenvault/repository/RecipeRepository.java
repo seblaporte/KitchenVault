@@ -18,6 +18,9 @@ public interface RecipeRepository extends JpaRepository<Recipe, String>, JpaSpec
     @Query("SELECT r FROM Recipe r WHERE r.lastSyncedAt < :threshold")
     List<Recipe> findOutdatedRecipes(@Param("threshold") Instant threshold);
 
+    @Query("SELECT r.id FROM Recipe r")
+    List<String> findAllIds();
+
     @Query(value = "SELECT * FROM recipe r WHERE (:maxTime IS NULL OR r.total_time_minutes <= :maxTime) ORDER BY RANDOM() LIMIT :count", nativeQuery = true)
     List<Recipe> findRandomRecipes(@Param("maxTime") Integer maxTime, @Param("count") int count);
 

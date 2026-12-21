@@ -36,6 +36,16 @@ ai:
     model-name: bge-m3
     base-url: https://oai.endpoints.kepler.ai.cloud.ovh.net/v1
     dimension: 1024
+  planner:
+    # Fenêtre (jours, avant et après la semaine planifiée) pendant laquelle une recette déjà
+    # planifiée n'est plus proposée — favoris compris. Relâchée seulement si le catalogue manque.
+    rotation-days: 28
+    candidate-count: 40
+    modification-candidate-count: 20
+    favorite-weight: 2.0
+    discovery-weight: 1.5
+    semantic-weight: 3.0
+    semantic-pool-size: 30
   shopping-list:
     basic-necessities:
       - eau

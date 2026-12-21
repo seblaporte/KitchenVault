@@ -36,6 +36,18 @@ public class WeeklyPlanSession {
     @Column(name = "pending_changes", columnDefinition = "jsonb")
     private String pendingChanges;
 
+    /** JSON array des identifiants de recettes déjà proposées dans cette conversation. */
+    @Nullable
+    @JdbcTypeCode(SqlTypes.JSON)
+    @Column(name = "proposed_recipe_ids", columnDefinition = "jsonb")
+    private String proposedRecipeIds;
+
+    /** JSON des contraintes saisies au lancement, réutilisées à chaque tour de conversation. */
+    @Nullable
+    @JdbcTypeCode(SqlTypes.JSON)
+    @Column(name = "constraints", columnDefinition = "jsonb")
+    private String constraints;
+
     @Column(name = "created_at", nullable = false)
     private Instant createdAt;
 

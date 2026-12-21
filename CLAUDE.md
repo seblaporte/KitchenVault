@@ -150,6 +150,8 @@ Standard AssertJ is imported statically; AssertJ-DB is called fully qualified to
 
 - `cookidoo.sync.cron: "-"` disables `@Scheduled` in tests
 - `cookidoo.service.url: http://localhost:9999` is intended for WireMock overrides in integration tests
+- `*IT` classes are **not** run by `mvn test` (default surefire includes). Run them with `mvn test -pl backend -Dtest='*IT' -Dsurefire.failIfNoSpecifiedTests=false`
+- The test datasource uses `jdbc:tc:pgvector:pg17` (Liquibase creates the `vector` extension); `src/test/resources/docker-java.properties` pins `api.version=1.44` because Docker Engine 29+ rejects docker-java's default API version
 
 ## AI weekly meal planner
 
@@ -159,8 +161,9 @@ Standard AssertJ is imported statically; AssertJ-DB is called fully qualified to
 
 ```
 processChat()
-  ├── Load/create WeeklyPlanSession
+  ├── Load/create WeeklyPlanSession (persist constraints on first turn, reuse them afterwards)
   ├── Fetch current week plan → inject into enriched message
+  ├── RecipeCandidateSelector.select() → inject [Recettes candidates] into enriched message
   ├── agent.chat() → WeeklyPlanAgentResult {
   │     reply, quickActions,
   │     mealAssignments: [{date, mealType, recipeId, recipeName}],
@@ -173,7 +176,9 @@ processChat()
   └── Return WeeklyPlanChatResponse with proposedChanges if any pending
 ```
 
-The agent has **no tools** — only the RAG `contentRetriever` for recipe context. The current week plan is injected as plain text in the enriched message.
+The agent has **no tools and no RAG retriever**. Candidate recipes are chosen in code by `RecipeCandidateSelector` (`ai/planner/`) and injected as compact lines; the LLM only arranges them into the week.
+
+`RecipeCandidateSelector` builds the pool in tiers — fresh recipes, then recipes planned within `ai.planner.rotation-days` around the week, then recipes already proposed in the session (`WeeklyPlanSession.proposedRecipeIds`) as a last resort. Rejected-list recipes and recipes already in the week are never proposed. Within a tier it does a weighted random draw (Efraimidis–Spirakis): favorites/discovery weights plus a rank-based semantic boost from a pgvector search on the user's expressed desire. Never reintroduce a pure similarity top-k: it returned the same recipes every week.
 
 ### Key pitfalls
 

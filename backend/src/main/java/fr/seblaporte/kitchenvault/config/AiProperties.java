@@ -5,7 +5,10 @@ import org.springframework.validation.annotation.Validated;
 
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Positive;
+import jakarta.validation.constraints.PositiveOrZero;
 import java.util.List;
 
 @ConfigurationProperties(prefix = "ai")
@@ -13,7 +16,8 @@ import java.util.List;
 public record AiProperties(
         @Valid @NotNull OvhProperties ovh,
         @Valid @NotNull OvhEmbeddingProperties ovhEmbedding,
-        @Valid @NotNull ShoppingListProperties shoppingList
+        @Valid @NotNull ShoppingListProperties shoppingList,
+        @Valid @NotNull PlannerProperties planner
 ) {
 
     public record OvhProperties(
@@ -31,5 +35,26 @@ public record AiProperties(
 
     public record ShoppingListProperties(
             @NotNull List<String> basicNecessities
+    ) {}
+
+    /**
+     * Réglages de la sélection des recettes candidates du planificateur hebdomadaire.
+     *
+     * @param rotationDays               fenêtre (avant et après la semaine) d'exclusion des recettes déjà planifiées
+     * @param candidateCount             nombre de candidates soumises au LLM pour une génération initiale
+     * @param modificationCandidateCount nombre de candidates pour une modification ponctuelle
+     * @param favoriteWeight             poids relatif d'une recette favorite dans le tirage
+     * @param discoveryWeight            poids relatif d'une recette « à découvrir » dans le tirage
+     * @param semanticWeight             bonus maximal d'une recette proche de l'envie exprimée
+     * @param semanticPoolSize           nombre de recettes remontées par la recherche vectorielle
+     */
+    public record PlannerProperties(
+            @PositiveOrZero int rotationDays,
+            @Min(1) int candidateCount,
+            @Min(1) int modificationCandidateCount,
+            @Positive double favoriteWeight,
+            @Positive double discoveryWeight,
+            @PositiveOrZero double semanticWeight,
+            @Min(1) int semanticPoolSize
     ) {}
 }

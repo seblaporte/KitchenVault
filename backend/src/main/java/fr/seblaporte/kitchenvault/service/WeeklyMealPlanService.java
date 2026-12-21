@@ -7,13 +7,18 @@ import fr.seblaporte.kitchenvault.ai.agent.WeeklyMealPlanAgent;
 import fr.seblaporte.kitchenvault.ai.agent.WeeklyPlanAgentResult;
 import fr.seblaporte.kitchenvault.ai.agent.WeeklyPlanAgentResult.AgentAction;
 import fr.seblaporte.kitchenvault.ai.agent.WeeklyPlanAgentResult.MealSlotAssignment;
+import fr.seblaporte.kitchenvault.ai.planner.CandidateRequest;
+import fr.seblaporte.kitchenvault.ai.planner.PlannerConstraints;
+import fr.seblaporte.kitchenvault.ai.planner.RecipeCandidate;
+import fr.seblaporte.kitchenvault.ai.planner.RecipeCandidateFormatter;
+import fr.seblaporte.kitchenvault.ai.planner.RecipeCandidateSelector;
+import fr.seblaporte.kitchenvault.config.AiProperties;
 import fr.seblaporte.kitchenvault.entity.MealPlanEntry;
 import fr.seblaporte.kitchenvault.entity.MealType;
 import fr.seblaporte.kitchenvault.entity.RecipeListRole;
 import fr.seblaporte.kitchenvault.entity.WeeklyPlanSession;
 import fr.seblaporte.kitchenvault.generated.model.PendingMealChangeDto;
 import fr.seblaporte.kitchenvault.generated.model.QuickActionDto;
-import fr.seblaporte.kitchenvault.generated.model.WeekConstraintsDto;
 import fr.seblaporte.kitchenvault.generated.model.WeeklyPlanChatRequest;
 import fr.seblaporte.kitchenvault.generated.model.WeeklyPlanChatResponse;
 import fr.seblaporte.kitchenvault.repository.RecipeRepository;
@@ -27,39 +32,44 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 @Service
 public class WeeklyMealPlanService {
 
     private static final Logger log = LoggerFactory.getLogger(WeeklyMealPlanService.class);
 
-    /**
-     * Marks the start of the free-text user message inside the enriched prompt. The RAG
-     * query transformer (see AiConfig) uses this to search only on the actual question,
-     * not on the injected week plan / recipe list context that precedes it.
-     */
+    /** Marks the start of the free-text user message inside the enriched prompt. */
     public static final String USER_MESSAGE_MARKER = "[Message utilisateur]\n";
+    static final String CANDIDATES_MARKER = "[Recettes candidates]";
 
     private final WeeklyMealPlanAgent agent;
     private final WeeklyPlanSessionRepository sessionRepository;
     private final MealPlanService mealPlanService;
     private final RecipeRepository recipeRepository;
     private final RecipeListService recipeListService;
+    private final RecipeCandidateSelector candidateSelector;
+    private final AiProperties.PlannerProperties plannerProperties;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     public WeeklyMealPlanService(WeeklyMealPlanAgent agent,
                                  WeeklyPlanSessionRepository sessionRepository,
                                  MealPlanService mealPlanService,
                                  RecipeRepository recipeRepository,
-                                 RecipeListService recipeListService) {
+                                 RecipeListService recipeListService,
+                                 RecipeCandidateSelector candidateSelector,
+                                 AiProperties aiProperties) {
         this.agent = agent;
         this.sessionRepository = sessionRepository;
         this.mealPlanService = mealPlanService;
         this.recipeRepository = recipeRepository;
         this.recipeListService = recipeListService;
+        this.candidateSelector = candidateSelector;
+        this.plannerProperties = aiProperties.planner();
     }
 
     @Transactional
@@ -72,10 +82,16 @@ public class WeeklyMealPlanService {
         WeeklyPlanSession session = sessionRepository.findById(request.getSessionId())
                 .orElseGet(() -> new WeeklyPlanSession(request.getSessionId(), request.getWeekStart()));
         session.setLastActiveAt(Instant.now());
+        PlannerConstraints requestConstraints = PlannerConstraints.from(request.getConstraints());
+        if (requestConstraints != null) {
+            session.setConstraints(serialize(requestConstraints));
+        }
         sessionRepository.save(session);
+        PlannerConstraints constraints = deserializeConstraints(session.getConstraints());
 
         List<MealPlanEntry> currentPlan = mealPlanService.getWeekPlan(request.getWeekStart());
-        String enrichedMessage = buildEnrichedMessage(request, session, currentPlan);
+        List<RecipeCandidate> candidates = selectCandidates(request, session, constraints, currentPlan);
+        String enrichedMessage = buildEnrichedMessage(request, session, constraints, currentPlan, candidates);
 
         WeeklyPlanAgentResult result;
         try {
@@ -119,6 +135,7 @@ public class WeeklyMealPlanService {
         }
 
         if (!assignments.isEmpty()) {
+            rememberProposedRecipes(session, assignments);
             if (!session.isInitialDone()) {
                 assignments.forEach(a -> {
                     try {
@@ -162,8 +179,35 @@ public class WeeklyMealPlanService {
                 .quickActions(quickActionDtos.isEmpty() ? null : quickActionDtos);
     }
 
+    private List<RecipeCandidate> selectCandidates(WeeklyPlanChatRequest request, WeeklyPlanSession session,
+                                                   PlannerConstraints constraints, List<MealPlanEntry> currentPlan) {
+        // Recipes already in the week are never re-proposed (no duplicate within a week);
+        // recipes already proposed in this conversation are only re-proposed as a last resort,
+        // which is what makes "Proposer autre chose" actually propose something else.
+        Set<String> weekRecipeIds = currentPlan.stream()
+                .map(MealPlanEntry::getRecipeIdSnapshot)
+                .collect(Collectors.toSet());
+        int count = session.isInitialDone()
+                ? plannerProperties.modificationCandidateCount()
+                : plannerProperties.candidateCount();
+        return candidateSelector.select(new CandidateRequest(
+                request.getWeekStart(),
+                weekRecipeIds,
+                deserializeIds(session.getProposedRecipeIds()),
+                constraints != null ? constraints.semanticQuery() : null,
+                count));
+    }
+
+    private void rememberProposedRecipes(WeeklyPlanSession session, List<MealSlotAssignment> assignments) {
+        Set<String> proposed = new LinkedHashSet<>(deserializeIds(session.getProposedRecipeIds()));
+        assignments.stream().map(MealSlotAssignment::recipeId).forEach(proposed::add);
+        session.setProposedRecipeIds(serialize(proposed));
+        sessionRepository.save(session);
+    }
+
     private String buildEnrichedMessage(WeeklyPlanChatRequest request, WeeklyPlanSession session,
-                                        List<MealPlanEntry> currentPlan) {
+                                        PlannerConstraints constraints, List<MealPlanEntry> currentPlan,
+                                        List<RecipeCandidate> candidates) {
         StringBuilder sb = new StringBuilder();
         sb.append("[Contexte de session]\n");
         sb.append("sessionId: ").append(request.getSessionId()).append("\n");
@@ -181,28 +225,17 @@ public class WeeklyMealPlanService {
         }
         sb.append("\n");
 
-        WeekConstraintsDto constraints = request.getConstraints();
-        if (constraints != null) {
-            sb.append("[Contraintes initiales]\n");
-            if (constraints.getAbsenceDays() != null && !constraints.getAbsenceDays().isEmpty()) {
-                sb.append("Jours d'absence : ").append(String.join(", ", constraints.getAbsenceDays())).append("\n");
-            }
-            if (constraints.getPriorityIngredients() != null && !constraints.getPriorityIngredients().isBlank()) {
-                sb.append("Ingrédients prioritaires : ").append(constraints.getPriorityIngredients()).append("\n");
-            }
-            if (constraints.getThermalConstraintDays() != null && !constraints.getThermalConstraintDays().isEmpty()) {
-                sb.append("Jours sans four : ").append(String.join(", ", constraints.getThermalConstraintDays())).append("\n");
-            }
-            if (constraints.getFreeText() != null && !constraints.getFreeText().isBlank()) {
-                sb.append("Remarques : ").append(constraints.getFreeText()).append("\n");
-            }
-            sb.append("\n");
+        String constraintsSection = constraints != null ? constraints.toPromptSection() : "";
+        if (!constraintsSection.isBlank()) {
+            sb.append("[Contraintes de la semaine]\n").append(constraintsSection).append("\n");
         }
 
-        // Favorites/discovery/rejected recipes are no longer dumped here — they're carried by
-        // the RAG retrieval itself (see RoleAwareRecipeContentRetriever), which excludes
-        // rejected recipes at the vector search level and tags favorites/discovery matches
-        // inline, bounded regardless of how large the user's lists grow.
+        // Candidates are chosen in code (RecipeCandidateSelector): rejected-list exclusion,
+        // rotation over recently planned recipes, session memory and weighted random draw.
+        // The LLM only arranges them into the week — it must not pick anything else.
+        sb.append(CANDIDATES_MARKER).append("\n");
+        sb.append(RecipeCandidateFormatter.format(candidates)).append("\n");
+
         sb.append(USER_MESSAGE_MARKER).append(request.getMessage());
         return sb.toString();
     }
@@ -250,6 +283,38 @@ public class WeeklyMealPlanService {
         }
         session.setLastActiveAt(Instant.now());
         sessionRepository.save(session);
+    }
+
+    private String serialize(Object value) {
+        try {
+            return objectMapper.writeValueAsString(value);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Failed to serialize weekly plan session state", e);
+        }
+    }
+
+    Set<String> deserializeIds(String json) {
+        if (json == null || json.isBlank()) {
+            return Set.of();
+        }
+        try {
+            return objectMapper.readValue(json, new TypeReference<LinkedHashSet<String>>() {});
+        } catch (JsonProcessingException e) {
+            log.error("Failed to deserialize proposed recipe ids", e);
+            return Set.of();
+        }
+    }
+
+    PlannerConstraints deserializeConstraints(String json) {
+        if (json == null || json.isBlank()) {
+            return null;
+        }
+        try {
+            return objectMapper.readValue(json, PlannerConstraints.class);
+        } catch (JsonProcessingException e) {
+            log.error("Failed to deserialize planner constraints", e);
+            return null;
+        }
     }
 
     List<Map<String, Object>> deserializePending(String json) {

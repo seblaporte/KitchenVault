@@ -11,8 +11,10 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDate;
+import java.util.HashSet;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Set;
 
 @Service
 @Transactional(readOnly = true)
@@ -137,6 +139,11 @@ public class MealPlanService {
 
     public List<MealPlanEntry> getRecipeHistory(String recipeId, int limit) {
         return mealPlanEntryRepository.findByRecipeIdOrderByEntryDateDesc(recipeId, PageRequest.of(0, limit));
+    }
+
+    /** Identifiants des recettes planifiées entre {@code from} et {@code to} inclus. */
+    public Set<String> getPlannedRecipeIds(LocalDate from, LocalDate to) {
+        return new HashSet<>(mealPlanEntryRepository.findRecentRecipeIds(from, to));
     }
 
     public List<Recipe> suggest(LocalDate date, MealType mealType, Integer maxTotalMinutes, int count) {

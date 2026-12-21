@@ -1,7 +1,7 @@
 spring:
   datasource:
     # Overridden by @DynamicPropertySource from Testcontainers in integration tests
-    url: jdbc:tc:postgresql:17:///cookidoo
+    url: jdbc:tc:pgvector:pg17:///cookidoo
     driver-class-name: org.testcontainers.jdbc.ContainerDatabaseDriver
   jpa:
     hibernate:

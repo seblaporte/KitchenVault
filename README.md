@@ -32,7 +32,7 @@ graph LR
 
 ### Assistant de suggestions de recettes
 
-Accessible depuis chaque créneau du planning. Un agent LangChain4J utilise la RAG (pgvector) pour suggérer des recettes contextuelles en mode conversationnel.
+Accessible depuis chaque créneau du planning. Un agent LangChain4J utilise la RAG (pgvector) pour suggérer des recettes contextuelles en mode conversationnel ; les résultats sont tirés au sein des plus pertinents pour ne pas répondre toujours la même chose, et les recettes « à éviter » ne sont jamais proposées.
 
 ### Planification IA hebdomadaire
 
@@ -43,6 +43,8 @@ Accessible via le bouton **"Planifier avec l'IA"** dans la vue planning. L'assis
 4. Demande confirmation avant d'appliquer les modifications
 
 L'orchestration est entièrement déterministe : le LLM retourne une sortie structurée (`mealAssignments`, `action`) et le service Java applique les écritures en base — le LLM ne touche jamais la base directement.
+
+Les recettes proposées au LLM sont choisies en code, pas par une recherche « top-k » : uniquement des plats (pas de desserts ni d'apéritifs), rotation sur 28 jours, recettes déjà proposées dans la conversation écartées, tirage aléatoire pondéré (favoris, recettes à découvrir, légumes de saison, envie exprimée). Les remarques libres (« sans porc », « que des plats rapides ») sont traduites en filtres par un second appel LLM. La variété obtenue est visible dans l'écran d'administration.
 
 ## Prérequis
 

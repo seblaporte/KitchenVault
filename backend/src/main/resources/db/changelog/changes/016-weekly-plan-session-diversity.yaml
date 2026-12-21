@@ -1,0 +1,18 @@
+databaseChangeLog:
+
+  - changeSet:
+      id: 016-weekly-plan-session-diversity
+      author: seblaporte
+      comment: >
+        Mémoire de session du planificateur IA : recettes déjà proposées dans la conversation
+        (exclues des tirages suivants) et contraintes initiales (réutilisées à chaque tour).
+      changes:
+        - addColumn:
+            tableName: weekly_plan_session
+            columns:
+              - column:
+                  name: proposed_recipe_ids
+                  type: jsonb
+              - column:
+                  name: constraints
+                  type: jsonb

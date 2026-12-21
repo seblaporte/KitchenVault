@@ -32,4 +32,10 @@ public interface MealPlanEntryRepository extends JpaRepository<MealPlanEntry, Lo
 
     @Query("SELECT DISTINCT e.recipe.id FROM MealPlanEntry e WHERE e.entryDate BETWEEN :from AND :to AND e.recipe IS NOT NULL")
     List<String> findRecentRecipeIds(@Param("from") LocalDate from, @Param("to") LocalDate to);
+
+    @Query("SELECT COUNT(e) FROM MealPlanEntry e WHERE e.entryDate BETWEEN :from AND :to")
+    long countPlannedMeals(@Param("from") LocalDate from, @Param("to") LocalDate to);
+
+    @Query("SELECT COUNT(DISTINCT e.recipeIdSnapshot) FROM MealPlanEntry e WHERE e.entryDate BETWEEN :from AND :to")
+    long countDistinctPlannedRecipes(@Param("from") LocalDate from, @Param("to") LocalDate to);
 }

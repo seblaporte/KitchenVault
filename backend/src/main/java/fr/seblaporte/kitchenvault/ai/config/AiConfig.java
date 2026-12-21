@@ -7,26 +7,22 @@ import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.embedding.EmbeddingModel;
 import dev.langchain4j.model.openai.OpenAiChatModel;
 import dev.langchain4j.model.openai.OpenAiEmbeddingModel;
-import dev.langchain4j.rag.DefaultRetrievalAugmentor;
-import dev.langchain4j.rag.RetrievalAugmentor;
 import dev.langchain4j.rag.content.retriever.ContentRetriever;
-import dev.langchain4j.rag.content.retriever.EmbeddingStoreContentRetriever;
-import dev.langchain4j.rag.query.Query;
 import dev.langchain4j.store.embedding.EmbeddingStore;
 import dev.langchain4j.store.embedding.pgvector.PgVectorEmbeddingStore;
+import fr.seblaporte.kitchenvault.ai.agent.PlannerIntentAgent;
 import fr.seblaporte.kitchenvault.ai.agent.RecipeSuggestionAgent;
 import fr.seblaporte.kitchenvault.ai.agent.ShoppingListConsolidationAgent;
 import fr.seblaporte.kitchenvault.ai.agent.WeeklyMealPlanAgent;
 import fr.seblaporte.kitchenvault.ai.memory.PostgresChatMemoryStore;
-import fr.seblaporte.kitchenvault.ai.service.RoleAwareRecipeContentRetriever;
+import fr.seblaporte.kitchenvault.ai.service.DiversifiedRecipeContentRetriever;
 import fr.seblaporte.kitchenvault.config.AiProperties;
 import fr.seblaporte.kitchenvault.service.RecipeListService;
-import fr.seblaporte.kitchenvault.service.WeeklyMealPlanService;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 import javax.sql.DataSource;
-import java.util.List;
+import java.util.random.RandomGenerator;
 
 @Configuration
 public class AiConfig {
@@ -69,26 +65,25 @@ public class AiConfig {
     }
 
     @Bean
-    public EmbeddingStoreContentRetriever contentRetriever(
+    public ContentRetriever recipeSuggestionContentRetriever(
             EmbeddingStore<TextSegment> embeddingStore,
-            EmbeddingModel embeddingModel) {
-        return EmbeddingStoreContentRetriever.builder()
-                .embeddingStore(embeddingStore)
-                .embeddingModel(embeddingModel)
-                .maxResults(10)
-                .minScore(0.6)
-                .build();
+            EmbeddingModel embeddingModel,
+            RecipeListService recipeListService) {
+        // Pool of 30 nearest recipes, 8 drawn with a weight decaying fast with the rank: the most
+        // relevant ones stay dominant, yet the same question doesn't always get the same answer.
+        return new DiversifiedRecipeContentRetriever(embeddingStore, embeddingModel, recipeListService,
+                RandomGenerator.getDefault(), 30, 8, 5.0, 1.5);
     }
 
     @Bean
     public RecipeSuggestionAgent recipeSuggestionAgent(
             ChatModel chatModel,
             PostgresChatMemoryStore chatMemoryStore,
-            EmbeddingStoreContentRetriever contentRetriever) {
+            ContentRetriever recipeSuggestionContentRetriever) {
 
         return AgenticServices.agentBuilder(RecipeSuggestionAgent.class)
                 .chatModel(chatModel)
-                .contentRetriever(contentRetriever)
+                .contentRetriever(recipeSuggestionContentRetriever)
                 .chatMemoryProvider(sessionId -> MessageWindowChatMemory.builder()
                         .id(sessionId)
                         .maxMessages(20)
@@ -110,46 +105,25 @@ public class AiConfig {
     }
 
     @Bean
-    public ContentRetriever weeklyPlanContentRetriever(
-            EmbeddingStore<TextSegment> embeddingStore,
-            EmbeddingModel embeddingModel,
-            RecipeListService recipeListService) {
-        // Rejected-list recipes are excluded at the vector search level (metadata filter) so
-        // they're never proposable, and favorites/discovery matches are fetched via a separate
-        // bounded, filtered search and tagged inline — see RoleAwareRecipeContentRetriever.
-        // This replaces dumping the 3 recipe lists as raw text in the prompt, which scaled with
-        // list size and could overflow the embedding model's context window.
-        return new RoleAwareRecipeContentRetriever(embeddingStore, embeddingModel, recipeListService);
-    }
-
-    @Bean
-    public WeeklyMealPlanAgent weeklyMealPlanAgent(
-            PostgresChatMemoryStore chatMemoryStore,
-            ContentRetriever weeklyPlanContentRetriever) {
-
-        // The prompt sent to this agent is enriched with the current week plan, which is not
-        // relevant as a RAG search query. RAG search must run only on the actual free-text
-        // question, so we strip everything before the user message marker before it gets embedded.
-        RetrievalAugmentor retrievalAugmentor = DefaultRetrievalAugmentor.builder()
-                .queryTransformer(query -> {
-                    String text = query.text();
-                    int markerIndex = text.lastIndexOf(WeeklyMealPlanService.USER_MESSAGE_MARKER);
-                    String searchText = markerIndex >= 0
-                            ? text.substring(markerIndex + WeeklyMealPlanService.USER_MESSAGE_MARKER.length())
-                            : text;
-                    return List.of(Query.from(searchText, query.metadata()));
-                })
-                .contentRetriever(weeklyPlanContentRetriever)
-                .build();
-
+    public WeeklyMealPlanAgent weeklyMealPlanAgent(PostgresChatMemoryStore chatMemoryStore) {
+        // No RAG here: candidate recipes are selected in code (RecipeCandidateSelector) and
+        // injected into the prompt by WeeklyMealPlanService. A pure similarity top-k on the
+        // user message returned the same recipes every week.
         return AgenticServices.agentBuilder(WeeklyMealPlanAgent.class)
                 .chatModel(weeklyPlanChatModel())
-                .retrievalAugmentor(retrievalAugmentor)
                 .chatMemoryProvider(sessionId -> MessageWindowChatMemory.builder()
                         .id(sessionId)
                         .maxMessages(40)
                         .chatMemoryStore(chatMemoryStore)
                         .build())
+                .build();
+    }
+
+    @Bean
+    public PlannerIntentAgent plannerIntentAgent() {
+        // Stateless, deterministic extraction: no memory, temperature 0 chat model.
+        return AgenticServices.agentBuilder(PlannerIntentAgent.class)
+                .chatModel(chatModel())
                 .build();
     }
 

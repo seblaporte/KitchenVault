@@ -99,6 +99,37 @@ class MealPlanEntryRepositoryIT {
     }
 
     @Test
+    void countPlannedMeals_andDistinctRecipes_withinWindow() {
+        Recipe a = recipeRepository.save(makeRecipeForVariety("v-a", "Recette A"));
+        Recipe b = recipeRepository.save(makeRecipeForVariety("v-b", "Recette B"));
+        LocalDate day = LocalDate.of(2026, 12, 1);
+        saveEntry(day, MealType.LUNCH, a);
+        saveEntry(day, MealType.DINNER, b);
+        saveEntry(day.plusDays(1), MealType.LUNCH, a);
+        saveEntry(day.plusDays(30), MealType.LUNCH, b);   // outside the window
+
+        assertThat(mealPlanEntryRepository.countPlannedMeals(day, day.plusDays(7))).isEqualTo(3);
+        assertThat(mealPlanEntryRepository.countDistinctPlannedRecipes(day, day.plusDays(7))).isEqualTo(2);
+    }
+
+    private Recipe makeRecipeForVariety(String id, String name) {
+        Recipe recipe = new Recipe(id);
+        recipe.setName(name);
+        recipe.setLastSyncedAt(java.time.Instant.now());
+        return recipe;
+    }
+
+    private void saveEntry(LocalDate date, MealType mealType, Recipe recipe) {
+        MealPlanEntry entry = new MealPlanEntry();
+        entry.setEntryDate(date);
+        entry.setMealType(mealType);
+        entry.setRecipe(recipe);
+        entry.setRecipeNameSnapshot(recipe.getName());
+        entry.setRecipeIdSnapshot(recipe.getId());
+        mealPlanEntryRepository.save(entry);
+    }
+
+    @Test
     void findRecentRecipeIds_returnsDistinctIds() {
         Recipe r1 = saveRecipe("r-1", "Recipe 1");
         Recipe r2 = saveRecipe("r-2", "Recipe 2");

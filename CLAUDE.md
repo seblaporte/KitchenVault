@@ -150,6 +150,8 @@ Standard AssertJ is imported statically; AssertJ-DB is called fully qualified to
 
 - `cookidoo.sync.cron: "-"` disables `@Scheduled` in tests
 - `cookidoo.service.url: http://localhost:9999` is intended for WireMock overrides in integration tests
+- `*IT` classes are **not** run by `mvn test` (default surefire includes). Run them with `mvn test -pl backend -Dtest='*IT' -Dsurefire.failIfNoSpecifiedTests=false`
+- The test datasource uses `jdbc:tc:pgvector:pg17` (Liquibase creates the `vector` extension); `src/test/resources/docker-java.properties` pins `api.version=1.44` because Docker Engine 29+ rejects docker-java's default API version
 
 ## AI weekly meal planner
 
@@ -159,21 +161,36 @@ Standard AssertJ is imported statically; AssertJ-DB is called fully qualified to
 
 ```
 processChat()
-  ├── Load/create WeeklyPlanSession
+  ├── Load/create WeeklyPlanSession (persist constraints on first turn, reuse them afterwards)
+  ├── PlannerIntentAgent.extract() on free text (remarks once per session, each non-command message)
+  │     → {desire, excludedIngredients, maxTotalMinutes}; failures are ignored
   ├── Fetch current week plan → inject into enriched message
+  ├── RecipeCandidateSelector.select() → inject [Recettes candidates] into enriched message
   ├── agent.chat() → WeeklyPlanAgentResult {
   │     reply, quickActions,
   │     mealAssignments: [{date, mealType, recipeId, recipeName}],
   │     action: APPLY_PENDING | CLEAR_PENDING | null }
   ├── If action == APPLY_PENDING → apply pending changes from session
   ├── If action == CLEAR_PENDING → clear pending changes from session
+  ├── validateAssignments(): drop ids not offered this turn (nor already in the week),
+  │     duplicates, out-of-week dates, bad meal types; recipe names come from the DB
   ├── If mealAssignments not empty:
   │     !initialDone → upsertEntry() each, setInitialDone(true)
   │     initialDone  → store as pendingChanges JSON on session
   └── Return WeeklyPlanChatResponse with proposedChanges if any pending
 ```
 
-The agent has **no tools** — only the RAG `contentRetriever` for recipe context. The current week plan is injected as plain text in the enriched message.
+The agent has **no tools and no RAG retriever**. Candidate recipes are chosen in code by `RecipeCandidateSelector` (`ai/planner/`) and injected as compact lines; the LLM only arranges them into the week.
+
+`RecipeCandidateSelector` builds the pool in tiers — fresh recipes, then recipes planned within `ai.planner.rotation-days` around the week, then recipes already proposed in the session (`WeeklyPlanSession.proposedRecipeIds`) as a last resort. Never proposed: rejected-list recipes, recipes already in the week, non-meal recipes (no category matching `ai.planner.meal-category-prefixes` — desserts, apéritifs, breads…), recipes mentioning a refused ingredient (name, category or ingredient, via accent/plural-tolerant `IngredientMatcher`), recipes over the required max time. In the fresh tier, quotas reserve slots for discovery then favorite recipes; the rest is a weighted random draw (Efraimidis–Spirakis): favorites/discovery weights, seasonal vegetables (`seasonal_vegetable`, fresh forms only, year-round ones ignored) and a rank-based semantic boost from a pgvector search on the user's expressed desire. Never reintroduce a pure similarity top-k: it returned the same recipes every week.
+
+Refused ingredients and time limits stated mid-conversation are persisted in the session's constraints (`intent`); a desire only drives the current turn.
+
+### Other AI features
+
+- **Recipe suggestion chat** (`RecipeSuggestionAgent`) uses `DiversifiedRecipeContentRetriever`: top 30 from pgvector (rejected filtered), then 8 drawn with weight `exp(-rank/5)` (×1.5 favorites). It prefixes `ID: …` to each content because the ID is no longer in the indexed text.
+- **Embedding text** is built by `RecipeEmbeddingText` (name, categories, cleaned ingredients, time, qualitative nutrition labels — no ID, no raw numbers). Changing it requires a re-index (`POST /api/v1/embeddings/index` or a Cookidoo sync).
+- **Variety metric**: `StatsService.plannerVariety()` → `AdminStatsDto.plannerVariety` (8-week window, distinct recipes vs meal catalog), shown on the admin page.
 
 ### Key pitfalls
 

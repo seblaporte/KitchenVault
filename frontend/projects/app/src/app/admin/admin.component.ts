@@ -17,10 +17,18 @@ interface SyncRun {
   errorMessage?: string;
 }
 
+interface PlannerVariety {
+  windowDays: number;
+  plannedMeals: number;
+  distinctRecipes: number;
+  mealCatalogSize: number;
+}
+
 interface AdminStats {
   recipeCount: number;
   collectionCount: number;
   lastSuccessfulSyncAt?: string;
+  plannerVariety?: PlannerVariety;
 }
 
 @Component({
@@ -35,7 +43,7 @@ interface AdminStats {
       <!-- Stats cards -->
       <section aria-labelledby="stats-heading">
         <h2 id="stats-heading" class="sr-only">Statistiques de la base de données</h2>
-        <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <div class="rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 p-6">
             <p class="text-sm font-medium text-stone-500 dark:text-stone-400">Recettes en base</p>
             <p class="mt-2 text-3xl font-semibold text-stone-900 dark:text-stone-100" aria-live="polite">
@@ -53,6 +61,30 @@ interface AdminStats {
             <p class="mt-2 text-sm font-medium text-stone-900 dark:text-stone-100" aria-live="polite">
               {{ formatDate(stats()?.lastSuccessfulSyncAt) }}
             </p>
+          </div>
+          <div
+            class="rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 p-6"
+            data-testid="planner-variety"
+          >
+            <p class="text-sm font-medium text-stone-500 dark:text-stone-400">Variété des menus</p>
+            @if (stats()?.plannerVariety; as variety) {
+              @if (variety.plannedMeals > 0) {
+                <p class="mt-2 text-3xl font-semibold text-stone-900 dark:text-stone-100" aria-live="polite">
+                  {{ variety.distinctRecipes }}
+                  <span class="text-sm font-medium text-stone-500 dark:text-stone-400">recettes différentes</span>
+                </p>
+                <p class="mt-1 text-xs text-stone-500 dark:text-stone-400">
+                  pour {{ variety.plannedMeals }} repas sur {{ variety.windowDays / 7 }} semaines
+                  · {{ catalogCoverage(variety) }} % du catalogue de plats
+                </p>
+              } @else {
+                <p class="mt-2 text-sm font-medium text-stone-900 dark:text-stone-100" aria-live="polite">
+                  Aucun repas planifié sur {{ variety.windowDays / 7 }} semaines
+                </p>
+              }
+            } @else {
+              <p class="mt-2 text-3xl font-semibold text-stone-900 dark:text-stone-100">—</p>
+            }
           </div>
         </div>
       </section>
@@ -285,6 +317,12 @@ export class AdminComponent implements OnInit, OnDestroy {
       'bg-red-100 text-red-800': status === 'FAILED',
       'bg-orange-100 text-orange-800': status === 'PARTIAL',
     };
+  }
+
+  /** Part du catalogue de plats servie au moins une fois sur la fenêtre, arrondie à l'entier. */
+  catalogCoverage(variety: PlannerVariety): number {
+    if (variety.mealCatalogSize <= 0) return 0;
+    return Math.round((100 * variety.distinctRecipes) / variety.mealCatalogSize);
   }
 
   formatDate(iso?: string): string {

@@ -23,7 +23,6 @@ import org.springframework.stereotype.Component;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -267,21 +266,7 @@ public class RecipeCandidateSelector {
         }
     }
 
-    /**
-     * Tirage pondéré sans remise (Efraimidis–Spirakis) : chaque élément reçoit la clé
-     * {@code -ln(u) / poids} et on garde les plus petites. La probabilité d'être tiré est
-     * proportionnelle au poids, en une seule passe.
-     */
     List<String> weightedSample(List<String> ids, Function<String, Double> weight, int count) {
-        if (ids.isEmpty() || count <= 0) {
-            return List.of();
-        }
-        record Keyed(String id, double key) {}
-        return ids.stream()
-                .map(id -> new Keyed(id, -Math.log(1.0 - random.nextDouble()) / weight.apply(id)))
-                .sorted(Comparator.comparingDouble(Keyed::key))
-                .limit(count)
-                .map(Keyed::id)
-                .toList();
+        return WeightedSampling.sample(ids, weight, count, random);
     }
 }

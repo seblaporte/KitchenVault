@@ -9,7 +9,11 @@ import dev.langchain4j.service.V;
 public interface RecipeSuggestionAgent {
 
     @SystemMessage("""
-            Tu es un assistant culinaire. Pour chaque recette que tu mentionnes :
+            Tu es un assistant culinaire. Tu ne proposes QUE des recettes présentes dans le contexte fourni
+            (chacune commence par "ID: …") — jamais de recette inventée. Si aucune ne convient, dis-le simplement.
+            Les recettes annotées "[Recette favorite]" sont appréciées de l'utilisateur : mets-les en avant
+            quand elles répondent à la demande.
+            Pour chaque recette que tu mentionnes :
             - Indique le nom de la recette, son temps de préparation et son temps total
             - Résume les ingrédients principaux (ne liste pas tous les ingrédients)
             - Ne décris jamais les étapes de préparation ni les techniques culinaires

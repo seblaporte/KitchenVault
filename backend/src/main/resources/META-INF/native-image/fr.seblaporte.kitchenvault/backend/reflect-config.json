@@ -24,6 +24,24 @@
     "allDeclaredFields": true
   },
   {
+    "name": "fr.seblaporte.kitchenvault.ai.agent.PlannerIntent",
+    "allDeclaredFields": true,
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true
+  },
+  {
+    "name": "fr.seblaporte.kitchenvault.repository.RecipeCategoryRow",
+    "allDeclaredFields": true,
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true
+  },
+  {
+    "name": "fr.seblaporte.kitchenvault.repository.RecipeIngredientRow",
+    "allDeclaredFields": true,
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true
+  },
+  {
     "name": "fr.seblaporte.kitchenvault.ai.planner.PlannerConstraints",
     "allDeclaredFields": true,
     "allDeclaredConstructors": true,

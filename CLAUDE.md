@@ -162,6 +162,8 @@ Standard AssertJ is imported statically; AssertJ-DB is called fully qualified to
 ```
 processChat()
   ├── Load/create WeeklyPlanSession (persist constraints on first turn, reuse them afterwards)
+  ├── PlannerIntentAgent.extract() on free text (remarks once per session, each non-command message)
+  │     → {desire, excludedIngredients, maxTotalMinutes}; failures are ignored
   ├── Fetch current week plan → inject into enriched message
   ├── RecipeCandidateSelector.select() → inject [Recettes candidates] into enriched message
   ├── agent.chat() → WeeklyPlanAgentResult {
@@ -170,6 +172,8 @@ processChat()
   │     action: APPLY_PENDING | CLEAR_PENDING | null }
   ├── If action == APPLY_PENDING → apply pending changes from session
   ├── If action == CLEAR_PENDING → clear pending changes from session
+  ├── validateAssignments(): drop ids not offered this turn (nor already in the week),
+  │     duplicates, out-of-week dates, bad meal types; recipe names come from the DB
   ├── If mealAssignments not empty:
   │     !initialDone → upsertEntry() each, setInitialDone(true)
   │     initialDone  → store as pendingChanges JSON on session
@@ -178,7 +182,9 @@ processChat()
 
 The agent has **no tools and no RAG retriever**. Candidate recipes are chosen in code by `RecipeCandidateSelector` (`ai/planner/`) and injected as compact lines; the LLM only arranges them into the week.
 
-`RecipeCandidateSelector` builds the pool in tiers — fresh recipes, then recipes planned within `ai.planner.rotation-days` around the week, then recipes already proposed in the session (`WeeklyPlanSession.proposedRecipeIds`) as a last resort. Rejected-list recipes and recipes already in the week are never proposed. Within a tier it does a weighted random draw (Efraimidis–Spirakis): favorites/discovery weights plus a rank-based semantic boost from a pgvector search on the user's expressed desire. Never reintroduce a pure similarity top-k: it returned the same recipes every week.
+`RecipeCandidateSelector` builds the pool in tiers — fresh recipes, then recipes planned within `ai.planner.rotation-days` around the week, then recipes already proposed in the session (`WeeklyPlanSession.proposedRecipeIds`) as a last resort. Never proposed: rejected-list recipes, recipes already in the week, non-meal recipes (no category matching `ai.planner.meal-category-prefixes` — desserts, apéritifs, breads…), recipes mentioning a refused ingredient (name, category or ingredient, via accent/plural-tolerant `IngredientMatcher`), recipes over the required max time. In the fresh tier, quotas reserve slots for discovery then favorite recipes; the rest is a weighted random draw (Efraimidis–Spirakis): favorites/discovery weights, seasonal vegetables (`seasonal_vegetable`, fresh forms only, year-round ones ignored) and a rank-based semantic boost from a pgvector search on the user's expressed desire. Never reintroduce a pure similarity top-k: it returned the same recipes every week.
+
+Refused ingredients and time limits stated mid-conversation are persisted in the session's constraints (`intent`); a desire only drives the current turn.
 
 ### Key pitfalls
 

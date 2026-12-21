@@ -1,5 +1,8 @@
 package fr.seblaporte.kitchenvault.repository;
 
+import fr.seblaporte.kitchenvault.entity.Category;
+import fr.seblaporte.kitchenvault.entity.Ingredient;
+import fr.seblaporte.kitchenvault.entity.IngredientGroup;
 import fr.seblaporte.kitchenvault.entity.Recipe;
 import org.assertj.db.type.Table;
 import org.junit.jupiter.api.BeforeEach;
@@ -29,11 +32,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 class RecipeRepositoryIT {
 
     @Autowired RecipeRepository recipeRepository;
+    @Autowired CategoryRepository categoryRepository;
     @Autowired DataSource dataSource;
 
     @BeforeEach
     void cleanUp() {
         recipeRepository.deleteAll();
+        categoryRepository.deleteAll();
     }
 
     @Test
@@ -48,11 +53,35 @@ class RecipeRepositoryIT {
     }
 
     @Test
-    void findAllIds_returnsEveryRecipeId() {
-        recipeRepository.save(makeRecipe("r-1", "Tarte aux pommes"));
-        recipeRepository.save(makeRecipe("r-2", "Soupe de légumes"));
+    void findRecipeCategoryRows_returnsOneRowPerCategory_andNullForUncategorizedRecipes() {
+        Category soups = categoryRepository.save(new Category("c-soup", "Soupes"));
+        Category mains = categoryRepository.save(new Category("c-main", "Plat principal - Viandes"));
+        Recipe soup = makeRecipe("r-1", "Soupe chinoise au bœuf");
+        soup.setTotalTimeMinutes(30);
+        soup.getCategories().addAll(List.of(soups, mains));
+        recipeRepository.save(soup);
+        recipeRepository.save(makeRecipe("r-2", "Sans catégorie"));
 
-        assertThat(recipeRepository.findAllIds()).containsExactlyInAnyOrder("r-1", "r-2");
+        List<RecipeCategoryRow> rows = recipeRepository.findRecipeCategoryRows();
+
+        assertThat(rows).containsExactlyInAnyOrder(
+                new RecipeCategoryRow("r-1", "Soupe chinoise au bœuf", 30, "Soupes"),
+                new RecipeCategoryRow("r-1", "Soupe chinoise au bœuf", 30, "Plat principal - Viandes"),
+                new RecipeCategoryRow("r-2", "Sans catégorie", null, null));
+    }
+
+    @Test
+    void findRecipeIngredientRows_returnsEveryIngredientWithItsRecipe() {
+        Recipe recipe = makeRecipe("r-1", "Poireaux vinaigrette");
+        IngredientGroup group = new IngredientGroup(recipe, "Principal", 0);
+        group.getIngredients().add(new Ingredient("i-1", group, "de poireaux", null, 0));
+        group.getIngredients().add(new Ingredient("i-2", group, "de moutarde", null, 1));
+        recipe.getIngredientGroups().add(group);
+        recipeRepository.save(recipe);
+
+        assertThat(recipeRepository.findRecipeIngredientRows()).containsExactlyInAnyOrder(
+                new RecipeIngredientRow("r-1", "de poireaux"),
+                new RecipeIngredientRow("r-1", "de moutarde"));
     }
 
     @Test

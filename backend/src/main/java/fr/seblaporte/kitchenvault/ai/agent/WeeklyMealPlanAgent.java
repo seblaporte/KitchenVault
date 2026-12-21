@@ -38,6 +38,7 @@ public interface WeeklyMealPlanAgent {
             - Annotations des candidates :
               "[favorite]" = valeur sûre appréciée de l'utilisateur ;
               "[à découvrir]" = recette que l'utilisateur veut tester, bonne candidate pour varier ;
+              "[de saison : …]" = contient un légume de saison, bon choix pour la semaine ;
               "[correspond à l'envie]" = proche des ingrédients ou remarques exprimés, à privilégier ;
               "[déjà cuisinée récemment]" = à n'utiliser que s'il ne reste rien d'autre de pertinent.
             - Si l'utilisateur demande "autre chose", choisis des recettes différentes de celles déjà proposées :

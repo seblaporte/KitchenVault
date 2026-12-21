@@ -12,7 +12,11 @@ import dev.langchain4j.store.embedding.EmbeddingStore;
 import fr.seblaporte.kitchenvault.config.AiProperties.PlannerProperties;
 import fr.seblaporte.kitchenvault.entity.Recipe;
 import fr.seblaporte.kitchenvault.entity.RecipeListRole;
+import fr.seblaporte.kitchenvault.entity.SeasonalVegetable;
+import fr.seblaporte.kitchenvault.repository.RecipeCategoryRow;
+import fr.seblaporte.kitchenvault.repository.RecipeIngredientRow;
 import fr.seblaporte.kitchenvault.repository.RecipeRepository;
+import fr.seblaporte.kitchenvault.repository.SeasonalVegetableRepository;
 import fr.seblaporte.kitchenvault.service.MealPlanService;
 import fr.seblaporte.kitchenvault.service.RecipeListService;
 import org.junit.jupiter.api.BeforeEach;
@@ -36,6 +40,7 @@ import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -46,12 +51,13 @@ import static org.mockito.Mockito.when;
 class RecipeCandidateSelectorTest {
 
     private static final LocalDate WEEK_START = LocalDate.of(2026, 12, 21);
-    private static final PlannerProperties PROPERTIES =
-            new PlannerProperties(28, 40, 20, 2.0, 1.5, 3.0, 30);
+    private static final List<String> MEAL_CATEGORIES = List.of("Plat principal", "Soupes");
+    private static final PlannerProperties PROPERTIES = properties(28, 3.0, 0.0, 0.0);
 
     @Mock RecipeRepository recipeRepository;
     @Mock RecipeListService recipeListService;
     @Mock MealPlanService mealPlanService;
+    @Mock SeasonalVegetableRepository seasonalVegetableRepository;
     @Mock EmbeddingStore<TextSegment> embeddingStore;
     @Mock EmbeddingModel embeddingModel;
 
@@ -65,6 +71,8 @@ class RecipeCandidateSelectorTest {
         when(recipeListService.getFavoriteRecipeIds()).thenReturn(Set.of());
         when(recipeListService.getDiscoveryRecipeIds()).thenReturn(Set.of());
         when(mealPlanService.getPlannedRecipeIds(any(), any())).thenReturn(Set.of());
+        when(seasonalVegetableRepository.findByMonth(anyInt())).thenReturn(List.of());
+        when(recipeRepository.findRecipeIngredientRows()).thenAnswer(invocation -> ingredientRows);
         when(recipeRepository.findAllById(any())).thenAnswer(invocation -> {
             Iterable<String> ids = invocation.getArgument(0);
             List<Recipe> recipes = new java.util.ArrayList<>();
@@ -129,7 +137,7 @@ class RecipeCandidateSelectorTest {
 
     @Test
     void select_rotationDisabled_doesNotQueryHistory() {
-        selector = newSelector(new PlannerProperties(0, 40, 20, 2.0, 1.5, 3.0, 30), new Random(1));
+        selector = newSelector(properties(0, 3.0, 0.0, 0.0), new Random(1));
 
         selector.select(request(Set.of(), Set.of(), null, 5));
 
@@ -203,7 +211,7 @@ class RecipeCandidateSelectorTest {
     void select_semanticMatchesAreBoostedAndTagged() {
         catalog(100);
         stubSemanticMatches("r50", "r51", "r52");
-        selector = newSelector(new PlannerProperties(28, 40, 20, 2.0, 1.5, 200.0, 30), new Random(7));
+        selector = newSelector(properties(28, 200.0, 0.0, 0.0), new Random(7));
 
         List<RecipeCandidate> result = selector.select(request(Set.of(), Set.of(), "poisson", 5));
 
@@ -236,20 +244,132 @@ class RecipeCandidateSelectorTest {
     }
 
     @Test
+    void select_neverProposesNonMealRecipes_butKeepsMixedOnes() {
+        catalogRows(List.of(
+                new RecipeCategoryRow("main", "Poulet rôti", 60, "Plat principal - Viandes"),
+                new RecipeCategoryRow("cake", "Tarte aux pommes", 60, "Pâtisserie, gâteaux et tartes"),
+                new RecipeCategoryRow("dip", "Houmous", 10, "Apéritifs, mises en bouche et snacks"),
+                new RecipeCategoryRow("soup", "Soupe chinoise", 30, "Apéritifs, mises en bouche et snacks"),
+                new RecipeCategoryRow("soup", "Soupe chinoise", 30, "Soupes"),
+                new RecipeCategoryRow("nocat", "Recette sans catégorie", 30, null)));
+
+        List<RecipeCandidate> result = selector.select(request(Set.of(), Set.of(), null, 10));
+
+        assertThat(ids(result)).containsExactlyInAnyOrder("main", "soup", "nocat");
+    }
+
+    @Test
+    void select_excludesRecipesMentioningRefusedIngredients_inNameCategoryOrIngredients() {
+        catalogRows(List.of(
+                new RecipeCategoryRow("pork", "Filet mignon au miel", 40, "Plat principal - Viandes"),
+                new RecipeCategoryRow("named", "Rôti de porc", 60, "Plat principal - Viandes"),
+                new RecipeCategoryRow("fish", "Dos de cabillaud", 30, "Plat principal - Poissons et fruits de mer"),
+                new RecipeCategoryRow("veggie", "Curry de lentilles", 35, "Plat principal - Végétarien")));
+        ingredientRows = List.of(
+                new RecipeIngredientRow("pork", "de filet mignon de porc"),
+                new RecipeIngredientRow("veggie", "de lentilles corail"));
+
+        List<RecipeCandidate> result = selector.select(new CandidateRequest(
+                WEEK_START, Set.of(), Set.of(), null, List.of("porc", "poisson"), null, 10));
+
+        assertThat(ids(result)).containsExactly("veggie");
+    }
+
+    @Test
+    void select_respectsMaxTotalTime_keepingRecipesWithUnknownTime() {
+        catalogRows(List.of(
+                new RecipeCategoryRow("quick", "Wok", 20, "Plat principal - Viandes"),
+                new RecipeCategoryRow("slow", "Pot-au-feu", 180, "Plat principal - Viandes"),
+                new RecipeCategoryRow("unknown", "Mystère", null, "Plat principal - Viandes")));
+
+        List<RecipeCandidate> result = selector.select(new CandidateRequest(
+                WEEK_START, Set.of(), Set.of(), null, List.of(), 30, 10));
+
+        assertThat(ids(result)).containsExactlyInAnyOrder("quick", "unknown");
+    }
+
+    @Test
+    void select_tagsAndBoostsSeasonalRecipes_ignoringProcessedFormsAndYearRoundVegetables() {
+        catalog(4);
+        ingredientRows = List.of(
+                new RecipeIngredientRow("r0", "de poireaux"),
+                new RecipeIngredientRow("r1", "de concentré de tomate"),
+                new RecipeIngredientRow("r2", "de carottes"),
+                new RecipeIngredientRow("r3", "de pousses d'épinards"));
+        when(seasonalVegetableRepository.findByMonth(12)).thenReturn(List.of(
+                new SeasonalVegetable("Poireau", new int[]{10, 11, 12, 1, 2, 3}),
+                new SeasonalVegetable("Tomate", new int[]{12}),
+                new SeasonalVegetable("Carotte", new int[]{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12})));
+
+        List<RecipeCandidate> result = selector.select(request(Set.of(), Set.of(), null, 4));
+
+        assertThat(result).filteredOn(c -> c.id().equals("r0")).singleElement()
+                .extracting(RecipeCandidate::seasonalIngredients).isEqualTo(List.of("Poireau"));
+        assertThat(result).filteredOn(c -> !c.id().equals("r0")).allMatch(c -> c.seasonalIngredients().isEmpty());
+    }
+
+    @Test
+    void select_seasonUsesTheMonthOfTheMiddleOfTheWeek() {
+        // Week of Monday 2026-06-29: Thursday is 2026-07-02, so July vegetables apply.
+        selector.select(new CandidateRequest(LocalDate.of(2026, 6, 29), Set.of(), Set.of(), null, 5));
+
+        verify(seasonalVegetableRepository).findByMonth(7);
+    }
+
+    @Test
+    void select_reservesAShareOfCandidatesForDiscoveryRecipes() {
+        catalog(200);
+        Set<String> discoveries = Set.of("r0", "r1", "r2", "r3", "r4", "r5");
+        when(recipeListService.getDiscoveryRecipeIds()).thenReturn(discoveries);
+        selector = newSelector(properties(28, 3.0, 0.0, 0.15), new Random(3));
+
+        for (int i = 0; i < 20; i++) {
+            List<RecipeCandidate> result = selector.select(request(Set.of(), Set.of(), null, 40));
+            // 15 % of 40 = 6 slots, and there are exactly 6 discovery recipes: all of them, every time.
+            assertThat(ids(result)).containsAll(discoveries).hasSize(40).doesNotHaveDuplicates();
+        }
+    }
+
+    @Test
+    void select_favoriteQuotaIsCappedByAvailableFavorites() {
+        catalog(50);
+        when(recipeListService.getFavoriteRecipeIds()).thenReturn(Set.of("r0", "r1"));
+        selector = newSelector(properties(28, 3.0, 0.5, 0.0), new Random(5));
+
+        List<RecipeCandidate> result = selector.select(request(Set.of(), Set.of(), null, 20));
+
+        assertThat(ids(result)).contains("r0", "r1").hasSize(20).doesNotHaveDuplicates();
+    }
+
+    @Test
     void select_zeroCount_returnsEmpty() {
         assertThat(selector.select(request(Set.of(), Set.of(), null, 0))).isEmpty();
     }
 
     // ── helpers ─────────────────────────────────────────────────────────────────────────────
 
-    private RecipeCandidateSelector newSelector(PlannerProperties properties, Random random) {
-        return new RecipeCandidateSelector(recipeRepository, recipeListService, mealPlanService,
-                embeddingStore, embeddingModel, properties, random);
+    private List<RecipeIngredientRow> ingredientRows = List.of();
+
+    private static PlannerProperties properties(int rotationDays, double semanticWeight,
+                                                double favoriteQuota, double discoveryQuota) {
+        return new PlannerProperties(rotationDays, 40, 20, 2.0, 1.5, semanticWeight, 30,
+                1.5, favoriteQuota, discoveryQuota, MEAL_CATEGORIES, true);
     }
 
+    private RecipeCandidateSelector newSelector(PlannerProperties properties, Random random) {
+        return new RecipeCandidateSelector(recipeRepository, recipeListService, mealPlanService,
+                seasonalVegetableRepository, embeddingStore, embeddingModel, properties, random);
+    }
+
+    /** Catalogue de {@code size} plats principaux r0..r{size-1}, de 30 minutes chacun. */
     private void catalog(int size) {
-        when(recipeRepository.findAllIds())
-                .thenReturn(IntStream.range(0, size).mapToObj(i -> "r" + i).toList());
+        catalogRows(IntStream.range(0, size)
+                .mapToObj(i -> new RecipeCategoryRow("r" + i, "Recette r" + i, 30, "Plat principal - Viandes"))
+                .toList());
+    }
+
+    private void catalogRows(List<RecipeCategoryRow> rows) {
+        when(recipeRepository.findRecipeCategoryRows()).thenReturn(rows);
     }
 
     private void stubSemanticMatches(String... ids) {

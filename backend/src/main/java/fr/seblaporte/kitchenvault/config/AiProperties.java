@@ -5,6 +5,8 @@ import org.springframework.validation.annotation.Validated;
 
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.DecimalMax;
+import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Positive;
@@ -47,6 +49,13 @@ public record AiProperties(
      * @param discoveryWeight            poids relatif d'une recette « à découvrir » dans le tirage
      * @param semanticWeight             bonus maximal d'une recette proche de l'envie exprimée
      * @param semanticPoolSize           nombre de recettes remontées par la recherche vectorielle
+     * @param seasonalWeight             poids relatif d'une recette contenant un légume de saison
+     * @param favoriteQuota              part minimale des candidates réservée aux favoris (si disponibles)
+     * @param discoveryQuota             part minimale des candidates réservée aux recettes à découvrir
+     * @param mealCategoryPrefixes       préfixes des catégories de plats servables au déjeuner/dîner ;
+     *                                   une recette sans aucune de ces catégories (dessert, apéritif…) est
+     *                                   écartée. Liste vide : pas de filtre.
+     * @param intentExtractionEnabled    active l'extraction LLM de l'envie / des exclusions du texte libre
      */
     public record PlannerProperties(
             @PositiveOrZero int rotationDays,
@@ -55,6 +64,15 @@ public record AiProperties(
             @Positive double favoriteWeight,
             @Positive double discoveryWeight,
             @PositiveOrZero double semanticWeight,
-            @Min(1) int semanticPoolSize
-    ) {}
+            @Min(1) int semanticPoolSize,
+            @Positive double seasonalWeight,
+            @DecimalMin("0.0") @DecimalMax("1.0") double favoriteQuota,
+            @DecimalMin("0.0") @DecimalMax("1.0") double discoveryQuota,
+            List<String> mealCategoryPrefixes,
+            boolean intentExtractionEnabled
+    ) {
+        public PlannerProperties {
+            mealCategoryPrefixes = mealCategoryPrefixes == null ? List.of() : List.copyOf(mealCategoryPrefixes);
+        }
+    }
 }

@@ -1,5 +1,7 @@
 package fr.seblaporte.kitchenvault.service;
 
+import fr.seblaporte.kitchenvault.ai.agent.PlannerIntent;
+import fr.seblaporte.kitchenvault.ai.agent.PlannerIntentAgent;
 import fr.seblaporte.kitchenvault.ai.agent.WeeklyMealPlanAgent;
 import fr.seblaporte.kitchenvault.ai.agent.WeeklyPlanAgentResult;
 import fr.seblaporte.kitchenvault.ai.agent.WeeklyPlanAgentResult.AgentAction;
@@ -50,18 +52,34 @@ class WeeklyMealPlanServiceTest {
     @Mock RecipeRepository recipeRepository;
     @Mock RecipeListService recipeListService;
     @Mock RecipeCandidateSelector candidateSelector;
+    @Mock PlannerIntentAgent intentAgent;
 
     WeeklyMealPlanService service;
 
     private static final LocalDate WEEK_START = LocalDate.of(2026, 5, 4);
-    private static final AiProperties.PlannerProperties PLANNER =
-            new AiProperties.PlannerProperties(28, 40, 20, 2.0, 1.5, 3.0, 30);
+    private static final AiProperties.PlannerProperties PLANNER = planner(true);
+
+    /** Recipes offered by the selector by default: the ids the LLM is allowed to place. */
+    private static final List<RecipeCandidate> DEFAULT_CANDIDATES = List.of(
+            candidate("r1", "Risotto"),
+            candidate("r7", "Risotto aux champignons"),
+            candidate("good-recipe", "Recette ok"),
+            candidate("bad-recipe", "Recette à éviter"));
 
     @BeforeEach
     void setUp() {
-        service = new WeeklyMealPlanService(agent, sessionRepository, mealPlanService, recipeRepository,
-                recipeListService, candidateSelector, new AiProperties(null, null, null, PLANNER));
-        when(candidateSelector.select(any())).thenReturn(List.of());
+        service = newService(PLANNER);
+        when(candidateSelector.select(any())).thenReturn(DEFAULT_CANDIDATES);
+    }
+
+    private WeeklyMealPlanService newService(AiProperties.PlannerProperties planner) {
+        return new WeeklyMealPlanService(agent, sessionRepository, mealPlanService, recipeRepository,
+                recipeListService, candidateSelector, intentAgent, new AiProperties(null, null, null, planner));
+    }
+
+    private static AiProperties.PlannerProperties planner(boolean intentExtraction) {
+        return new AiProperties.PlannerProperties(28, 40, 20, 2.0, 1.5, 3.0, 30, 1.5, 0.2, 0.15,
+                List.of("Plat principal"), intentExtraction);
     }
 
     @Test
@@ -356,6 +374,7 @@ class WeeklyMealPlanServiceTest {
         stubAgentReply(List.of(
                 new MealSlotAssignment("2026-05-05", "DINNER", "r7", "Risotto"),
                 new MealSlotAssignment("2026-05-06", "DINNER", "bad", "Recette à éviter")));
+        when(candidateSelector.select(any())).thenReturn(List.of(candidate("r7", "Risotto"), candidate("bad", "Recette à éviter")));
 
         service.processChat(buildRequest("Change le dîner de mardi"));
 
@@ -418,6 +437,154 @@ class WeeklyMealPlanServiceTest {
         ArgumentCaptor<CandidateRequest> captor = ArgumentCaptor.forClass(CandidateRequest.class);
         verify(candidateSelector).select(captor.capture());
         return captor.getValue();
+    }
+
+    // ── intent extraction ───────────────────────────────────────────────────────────────────
+
+    @Test
+    void processChat_freeMessage_extractsIntent_andUsesItForCandidateSelection() {
+        WeeklyPlanSession session = new WeeklyPlanSession("session-1", WEEK_START);
+        session.setInitialDone(true);
+        when(sessionRepository.findById("session-1")).thenReturn(Optional.of(session));
+        when(sessionRepository.save(any())).thenReturn(session);
+        when(mealPlanService.getWeekPlan(WEEK_START)).thenReturn(List.of());
+        stubAgentReply(List.of());
+        when(intentAgent.extract("Plutôt du poisson mardi, et rien de plus de 30 minutes"))
+                .thenReturn(new PlannerIntent("poisson", List.of(), 30));
+
+        service.processChat(buildRequest("Plutôt du poisson mardi, et rien de plus de 30 minutes"));
+
+        CandidateRequest request = captureCandidateRequest();
+        assertThat(request.semanticQuery()).isEqualTo("poisson");
+        assertThat(request.maxTotalMinutes()).isEqualTo(30);
+    }
+
+    @Test
+    void processChat_uiCommands_doNotTriggerIntentExtraction() {
+        stubNewSession();
+        stubAgentReply(List.of());
+
+        service.processChat(buildRequest("Génère mon menu."));
+        service.processChat(buildRequest("CONFIRM"));
+        service.processChat(buildRequest("reject"));
+
+        verify(intentAgent, never()).extract(anyString());
+    }
+
+    @Test
+    void processChat_constraintsRemarks_areExtractedOnce_andStoredOnSession() {
+        stubNewSession();
+        stubAgentReply(List.of());
+        when(intentAgent.extract("Sans porc, envie de cuisine asiatique"))
+                .thenReturn(new PlannerIntent("cuisine asiatique", List.of("porc"), null));
+
+        service.processChat(buildRequest("Génère mon menu avec ces contraintes.")
+                .constraints(new WeekConstraintsDto().priorityIngredients("saumon").freeText("Sans porc, envie de cuisine asiatique")));
+
+        CandidateRequest request = captureCandidateRequest();
+        assertThat(request.semanticQuery()).isEqualTo("saumon. cuisine asiatique");
+        assertThat(request.excludedIngredients()).containsExactly("porc");
+        ArgumentCaptor<WeeklyPlanSession> saved = ArgumentCaptor.forClass(WeeklyPlanSession.class);
+        verify(sessionRepository, atLeastOnce()).save(saved.capture());
+        assertThat(saved.getAllValues().get(0).getConstraints()).contains("\"excludedIngredients\":[\"porc\"]");
+        verify(intentAgent, times(1)).extract(anyString());
+    }
+
+    @Test
+    void processChat_exclusionStatedMidConversation_persistsForLaterTurns() {
+        WeeklyPlanSession session = new WeeklyPlanSession("session-1", WEEK_START);
+        session.setInitialDone(true);
+        when(sessionRepository.findById("session-1")).thenReturn(Optional.of(session));
+        when(sessionRepository.save(any())).thenReturn(session);
+        when(mealPlanService.getWeekPlan(WEEK_START)).thenReturn(List.of());
+        stubAgentReply(List.of());
+        when(intentAgent.extract("Finalement pas de champignons"))
+                .thenReturn(new PlannerIntent(null, List.of("champignon"), null));
+
+        service.processChat(buildRequest("Finalement pas de champignons"));
+        service.processChat(buildRequest("Proposer autre chose"));
+
+        ArgumentCaptor<CandidateRequest> captor = ArgumentCaptor.forClass(CandidateRequest.class);
+        verify(candidateSelector, times(2)).select(captor.capture());
+        assertThat(captor.getAllValues()).allSatisfy(r -> assertThat(r.excludedIngredients()).containsExactly("champignon"));
+    }
+
+    @Test
+    void processChat_intentExtractionFailure_doesNotBreakPlanning() {
+        stubNewSession();
+        stubAgentReply(List.of());
+        when(intentAgent.extract(anyString())).thenThrow(new RuntimeException("LLM down"));
+
+        WeeklyPlanChatResponse response = service.processChat(buildRequest("Génère mon menu avec ces contraintes.")
+                .constraints(new WeekConstraintsDto().freeText("plutôt léger")));
+
+        assertThat(response.getReply()).isEqualTo("Ok");
+        // Without extraction, raw remarks still drive the semantic search.
+        assertThat(captureCandidateRequest().semanticQuery()).isEqualTo("plutôt léger");
+    }
+
+    @Test
+    void processChat_intentExtractionDisabled_neverCallsTheAgent() {
+        service = newService(planner(false));
+        stubNewSession();
+        stubAgentReply(List.of());
+
+        service.processChat(buildRequest("Je veux du poisson").constraints(new WeekConstraintsDto().freeText("léger")));
+
+        verify(intentAgent, never()).extract(anyString());
+    }
+
+    // ── assignment validation ───────────────────────────────────────────────────────────────
+
+    @Test
+    void processChat_dropsAssignmentsOfRecipesThatWereNotOffered_andSaysSo() {
+        WeeklyPlanSession session = stubNewSession();
+        stubAgentReply(List.of(
+                new MealSlotAssignment("2026-05-05", "DINNER", "r1", "Risotto"),
+                new MealSlotAssignment("2026-05-06", "DINNER", "hallucinated-id", "Recette inventée")));
+
+        WeeklyPlanChatResponse response = service.processChat(buildRequest("Génère mon menu."));
+
+        verify(mealPlanService).upsertEntry(LocalDate.of(2026, 5, 5), MealType.DINNER, "r1");
+        verify(mealPlanService, never()).upsertEntry(any(), any(), eq("hallucinated-id"));
+        assertThat(response.getReply()).contains("1 proposition(s) ignorée(s)");
+        assertThat(session.isInitialDone()).isTrue();
+    }
+
+    @Test
+    void validateAssignments_keepsRecipesAlreadyInTheWeek_soTheyCanBeMoved() {
+        MealPlanEntry entry = new MealPlanEntry();
+        entry.setEntryDate(WEEK_START);
+        entry.setMealType(MealType.LUNCH);
+        entry.setRecipeNameSnapshot("Salade niçoise");
+        entry.setRecipeIdSnapshot("in-week");
+
+        List<MealSlotAssignment> valid = service.validateAssignments(
+                List.of(new MealSlotAssignment("2026-05-06", "DINNER", "in-week", "Salade")),
+                List.of(), List.of(entry), WEEK_START);
+
+        assertThat(valid).containsExactly(new MealSlotAssignment("2026-05-06", "DINNER", "in-week", "Salade niçoise"));
+    }
+
+    @Test
+    void validateAssignments_rejectsDuplicatesOutOfWeekDatesAndInvalidMealTypes_andFixesNames() {
+        List<MealSlotAssignment> valid = service.validateAssignments(List.of(
+                        new MealSlotAssignment("2026-05-05", "dinner", "r1", "Nom inventé"),
+                        new MealSlotAssignment("2026-05-06", "LUNCH", "r1", "Risotto"),        // same recipe twice
+                        new MealSlotAssignment("2026-05-05", "DINNER", "r7", "Risotto"),       // same slot twice
+                        new MealSlotAssignment("2026-05-11", "LUNCH", "good-recipe", "Ok"),   // next week
+                        new MealSlotAssignment("pas une date", "LUNCH", "good-recipe", "Ok"),
+                        new MealSlotAssignment("2026-05-07", "BRUNCH", "good-recipe", "Ok"),
+                        new MealSlotAssignment("2026-05-10", "LUNCH", "good-recipe", "Ok")),  // Sunday: in week
+                DEFAULT_CANDIDATES, List.of(), WEEK_START);
+
+        assertThat(valid).containsExactly(
+                new MealSlotAssignment("2026-05-05", "DINNER", "r1", "Risotto"),
+                new MealSlotAssignment("2026-05-10", "LUNCH", "good-recipe", "Recette ok"));
+    }
+
+    private static RecipeCandidate candidate(String id, String name) {
+        return new RecipeCandidate(recipe(id, name), null, false, false);
     }
 
     private static Recipe recipe(String id, String name) {

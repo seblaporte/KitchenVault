@@ -46,6 +46,19 @@ ai:
     discovery-weight: 1.5
     semantic-weight: 3.0
     semantic-pool-size: 30
+    seasonal-weight: 1.5
+    favorite-quota: 0.2
+    discovery-quota: 0.15
+    intent-extraction-enabled: true
+    # Catégories Cookidoo servables au déjeuner/dîner (préfixes). Les recettes n'ayant aucune de
+    # ces catégories (pâtisseries, apéritifs, pains, petits-déjeuners…) ne sont jamais proposées.
+    meal-category-prefixes:
+      - "Plat principal"
+      - "Pâtes et riz"
+      - "Quiches, pizzas et cakes"
+      - "Soupes"
+      - "Entrées et salades"
+      - "Menus"
   shopping-list:
     basic-necessities:
       - eau

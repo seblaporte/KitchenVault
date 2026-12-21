@@ -70,6 +70,9 @@ public final class RecipeCandidateFormatter {
         } else if (candidate.role() == RecipeListRole.DISCOVERY) {
             tags.add("[à découvrir]");
         }
+        if (!candidate.seasonalIngredients().isEmpty()) {
+            tags.add("[de saison : " + String.join(", ", candidate.seasonalIngredients()).toLowerCase() + "]");
+        }
         if (candidate.semanticMatch()) {
             tags.add("[correspond à l'envie]");
         }

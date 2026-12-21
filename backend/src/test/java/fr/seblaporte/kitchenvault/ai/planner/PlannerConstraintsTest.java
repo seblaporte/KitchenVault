@@ -1,6 +1,7 @@
 package fr.seblaporte.kitchenvault.ai.planner;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import fr.seblaporte.kitchenvault.ai.agent.PlannerIntent;
 import fr.seblaporte.kitchenvault.generated.model.WeekConstraintsDto;
 import org.junit.jupiter.api.Test;
 
@@ -37,6 +38,29 @@ class PlannerConstraintsTest {
     }
 
     @Test
+    void semanticQuery_prefersExtractedDesireOverRawRemarks() {
+        PlannerConstraints constraints = new PlannerConstraints(List.of(), "saumon", List.of(),
+                "on reçoit des amis samedi, et j'ai envie de cuisine asiatique")
+                .withIntent(new PlannerIntent("cuisine asiatique", List.of(), null));
+
+        assertThat(constraints.semanticQuery()).isEqualTo("saumon. cuisine asiatique");
+    }
+
+    @Test
+    void semanticQuery_dropsRemarks_whenExtractionFoundNoDesire() {
+        PlannerConstraints constraints = new PlannerConstraints(List.of(), null, List.of(), "pas de porc")
+                .withIntent(new PlannerIntent(null, List.of("porc"), null));
+
+        assertThat(constraints.semanticQuery()).isEmpty();
+    }
+
+    @Test
+    void intentSource_isTheFreeText() {
+        assertThat(new PlannerConstraints(List.of(), "saumon", List.of(), "  sans porc ").intentSource()).isEqualTo("sans porc");
+        assertThat(new PlannerConstraints(List.of(), "saumon", List.of(), null).intentSource()).isEmpty();
+    }
+
+    @Test
     void semanticQuery_isEmpty_whenNoDesireExpressed() {
         PlannerConstraints constraints = new PlannerConstraints(List.of("MONDAY"), " ", List.of("TUESDAY"), null);
 
@@ -54,7 +78,8 @@ class PlannerConstraintsTest {
     @Test
     void jsonRoundTrip_preservesConstraints() throws Exception {
         ObjectMapper mapper = new ObjectMapper();
-        PlannerConstraints original = new PlannerConstraints(List.of("MONDAY"), "poulet", List.of("FRIDAY"), "rapide");
+        PlannerConstraints original = new PlannerConstraints(List.of("MONDAY"), "poulet", List.of("FRIDAY"), "rapide")
+                .withIntent(new PlannerIntent("plats rapides", List.of("porc"), 30));
 
         PlannerConstraints restored = mapper.readValue(mapper.writeValueAsString(original), PlannerConstraints.class);
 

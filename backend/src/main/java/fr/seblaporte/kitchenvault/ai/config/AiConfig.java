@@ -10,6 +10,7 @@ import dev.langchain4j.model.openai.OpenAiEmbeddingModel;
 import dev.langchain4j.rag.content.retriever.EmbeddingStoreContentRetriever;
 import dev.langchain4j.store.embedding.EmbeddingStore;
 import dev.langchain4j.store.embedding.pgvector.PgVectorEmbeddingStore;
+import fr.seblaporte.kitchenvault.ai.agent.PlannerIntentAgent;
 import fr.seblaporte.kitchenvault.ai.agent.RecipeSuggestionAgent;
 import fr.seblaporte.kitchenvault.ai.agent.ShoppingListConsolidationAgent;
 import fr.seblaporte.kitchenvault.ai.agent.WeeklyMealPlanAgent;
@@ -113,6 +114,14 @@ public class AiConfig {
                         .maxMessages(40)
                         .chatMemoryStore(chatMemoryStore)
                         .build())
+                .build();
+    }
+
+    @Bean
+    public PlannerIntentAgent plannerIntentAgent() {
+        // Stateless, deterministic extraction: no memory, temperature 0 chat model.
+        return AgenticServices.agentBuilder(PlannerIntentAgent.class)
+                .chatModel(chatModel())
                 .build();
     }
 

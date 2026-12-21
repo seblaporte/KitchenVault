@@ -3,6 +3,7 @@ import { CommonModule } from '@angular/common';
 import { HttpErrorResponse } from '@angular/common/http';
 import { FormsModule } from '@angular/forms';
 import { catchError, of } from 'rxjs';
+import { aiErrorMessage } from '../../shared/ai-error';
 import {
   ChatService,
   PendingMealChangeDto,
@@ -387,7 +388,7 @@ export class WeeklyPlanDrawerComponent implements OnChanges, OnDestroy {
         if (err.status === 422) {
           this.error.set('Vous n\'avez pas encore de recettes dans votre base. Ajoutez des recettes pour utiliser la planification IA.');
         } else {
-          this.error.set('Impossible de contacter l\'assistant IA. Veuillez réessayer.');
+          this.error.set(aiErrorMessage(err, 'Impossible de contacter l\'assistant IA. Veuillez réessayer.'));
         }
         return of(null);
       }))

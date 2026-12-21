@@ -6,6 +6,8 @@ import {
   heroSparkles, heroTrash, heroChevronDown, heroXMark, heroCheck, heroShoppingCart, heroEnvelope,
 } from '@ng-icons/heroicons/outline';
 import { catchError, EMPTY } from 'rxjs';
+import { ToastService } from '../shared/toast/toast.service';
+import { aiErrorMessage } from '../shared/ai-error';
 import {
   ShoppingListService, RecipesService,
   ShoppingListDto, ShoppingListItemDto, ShoppingListRecipeDto, ShoppingCategory,
@@ -650,6 +652,7 @@ export class ShoppingListComponent implements OnInit, OnDestroy {
   anyExpanded = computed(() => this.expandedRecipes().size > 0);
 
   private renderer = inject(Renderer2);
+  private toast = inject(ToastService);
   private document = inject(DOCUMENT);
 
   constructor(
@@ -756,7 +759,17 @@ export class ShoppingListComponent implements OnInit, OnDestroy {
     }, 550);
 
     this.shoppingListService.consolidateShoppingList()
-      .pipe(catchError(() => EMPTY))
+      .pipe(catchError(err => {
+        // Without this, the "consolidating" state and its step timer would never end.
+        clearInterval(stepTimer);
+        this.consolidating.set(false);
+        this.toast.show({
+          type: 'error',
+          title: 'Consolidation impossible',
+          message: aiErrorMessage(err, 'La liste de courses n\'a pas pu être consolidée. Veuillez réessayer.'),
+        }, 8000);
+        return EMPTY;
+      }))
       .subscribe(list => {
         clearInterval(stepTimer);
         this.shoppingList.set(list);

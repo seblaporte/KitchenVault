@@ -22,6 +22,9 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import java.time.Instant;
 import java.util.Optional;
 
+import fr.seblaporte.kitchenvault.ai.service.EmbeddingIndexRunStore;
+import fr.seblaporte.kitchenvault.generated.model.AiErrorCode;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.when;
 
@@ -32,6 +35,7 @@ class StatsServiceTest {
     @Mock CollectionRepository collectionRepository;
     @Mock SyncRunRepository syncRunRepository;
     @Mock MealPlanEntryRepository mealPlanEntryRepository;
+    @Mock EmbeddingIndexRunStore embeddingIndexRunStore;
 
     private static final LocalDate TODAY = LocalDate.of(2026, 12, 21);
     private StatsService statsService;
@@ -41,7 +45,7 @@ class StatsServiceTest {
         AiProperties.PlannerProperties planner = new AiProperties.PlannerProperties(28, 40, 20, 2.0, 1.5, 3.0, 30,
                 1.5, 0.2, 0.15, List.of("Plat principal", "Soupes"), true);
         statsService = new StatsService(recipeRepository, collectionRepository, syncRunRepository,
-                mealPlanEntryRepository, new AiProperties(null, null, null, planner),
+                mealPlanEntryRepository, new AiProperties(null, null, null, planner), embeddingIndexRunStore,
                 Clock.fixed(TODAY.atStartOfDay(ZoneOffset.UTC).toInstant(), ZoneOffset.UTC));
     }
 
@@ -90,5 +94,22 @@ class StatsServiceTest {
         StatsService.AdminStats stats = statsService.getAdminStats();
 
         assertThat(stats.lastSuccessfulSyncAt()).isEqualTo(expectedTime);
+    }
+
+    @Test
+    void getAdminStats_embeddingIndex_reportsIndexSizeAndLastFailedRun() {
+        when(syncRunRepository.findTopByStatusOrderByStartedAtDesc(SyncStatus.SUCCESS)).thenReturn(Optional.empty());
+        when(recipeRepository.count()).thenReturn(415L);
+        EmbeddingIndexRunStore.Run failed = new EmbeddingIndexRunStore.Run(Instant.parse("2026-12-21T08:00:00Z"),
+                Instant.parse("2026-12-21T08:00:02Z"), EmbeddingIndexRunStore.Status.FAILED, null,
+                AiErrorCode.AI_AUTHENTICATION_FAILED, "Forbidden: authentication failed.");
+        when(embeddingIndexRunStore.countIndexedRecipes()).thenReturn(0L);
+        when(embeddingIndexRunStore.latest()).thenReturn(Optional.of(failed));
+
+        StatsService.EmbeddingIndexStatus index = statsService.getAdminStats().embeddingIndex();
+
+        assertThat(index.indexedRecipes()).isZero();
+        assertThat(index.recipeCount()).isEqualTo(415L);
+        assertThat(index.lastRun()).isEqualTo(failed);
     }
 }

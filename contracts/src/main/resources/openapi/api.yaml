@@ -105,7 +105,9 @@ paths:
         Permet de réindexer sans relancer une synchronisation Cookidoo complète.
       responses:
         "202":
-          description: Indexation démarrée
+          description: >
+            Indexation démarrée. Son résultat (succès, ou échec et sa cause) apparaît ensuite dans
+            GET /api/v1/admin/stats (embeddingIndex.lastRun).
 
   # ─── Administration ──────────────────────────────────────────────────────────
 
@@ -522,7 +524,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorDto"
         "503":
-          description: Service IA indisponible
+          description: Service IA indisponible (ErrorDto.code précise la cause, voir AiErrorCode)
           content:
             application/json:
               schema:
@@ -551,7 +553,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ChatResponseDto"
         "503":
-          description: Service IA indisponible
+          description: Service IA indisponible (ErrorDto.code précise la cause, voir AiErrorCode)
           content:
             application/json:
               schema:
@@ -991,7 +993,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorDto"
         "503":
-          description: Service IA indisponible
+          description: Service IA indisponible (ErrorDto.code précise la cause, voir AiErrorCode)
           content:
             application/json:
               schema:
@@ -1176,6 +1178,60 @@ components:
           nullable: true
         plannerVariety:
           $ref: "#/components/schemas/PlannerVarietyDto"
+        embeddingIndex:
+          $ref: "#/components/schemas/EmbeddingIndexStatusDto"
+
+    EmbeddingIndexStatusDto:
+      type: object
+      description: >
+        État de l'index des embeddings, dont dépendent la recherche sémantique du planificateur et
+        le chat de suggestions. Une indexation en échec (ex. jeton OVH expiré) n'est visible qu'ici.
+      required: [indexedRecipes, recipeCount]
+      properties:
+        indexedRecipes:
+          type: integer
+          format: int64
+          description: Nombre de recettes présentes dans l'index
+        recipeCount:
+          type: integer
+          format: int64
+          description: Nombre de recettes du catalogue
+        lastRun:
+          $ref: "#/components/schemas/EmbeddingIndexRunDto"
+
+    EmbeddingIndexRunDto:
+      type: object
+      description: Dernière indexation des embeddings (manuelle ou après une synchronisation)
+      required: [startedAt, status]
+      properties:
+        startedAt:
+          type: string
+          format: date-time
+        completedAt:
+          type: string
+          format: date-time
+          nullable: true
+        status:
+          type: string
+          enum: [RUNNING, SUCCESS, FAILED]
+        indexedRecipes:
+          type: integer
+          nullable: true
+          description: Recettes indexées (succès uniquement)
+        errorCode:
+          $ref: "#/components/schemas/AiErrorCode"
+        errorMessage:
+          type: string
+          nullable: true
+
+    AiErrorCode:
+      type: string
+      nullable: true
+      description: >
+        Cause d'un échec du service IA. AI_AUTHENTICATION_FAILED : jeton OVH refusé (expiré ou
+        invalide) ; AI_UNAVAILABLE : service injoignable, délai dépassé ou quota atteint ;
+        AI_ERROR : autre erreur (réponse illisible…).
+      enum: [AI_AUTHENTICATION_FAILED, AI_UNAVAILABLE, AI_ERROR]
 
     PlannerVarietyDto:
       type: object
@@ -1871,3 +1927,9 @@ components:
         details:
           type: string
           nullable: true
+        code:
+          type: string
+          nullable: true
+          description: >
+            Code d'erreur stable, exploitable par le front. Pour une panne de l'IA (réponse 503),
+            une valeur de AiErrorCode.

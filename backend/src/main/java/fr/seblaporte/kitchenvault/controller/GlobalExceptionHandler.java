@@ -1,5 +1,7 @@
 package fr.seblaporte.kitchenvault.controller;
 
+import dev.langchain4j.exception.LangChain4jException;
+import fr.seblaporte.kitchenvault.ai.error.AiFailure;
 import fr.seblaporte.kitchenvault.exception.InvalidWeekStartException;
 import fr.seblaporte.kitchenvault.generated.model.ErrorDto;
 import fr.seblaporte.kitchenvault.service.MealPlanService;
@@ -56,6 +58,24 @@ public class GlobalExceptionHandler {
         ErrorDto error = new ErrorDto();
         error.setMessage(ex.getMessage());
         return ResponseEntity.status(HttpStatus.CONFLICT).body(error);
+    }
+
+    @ExceptionHandler(AiFailure.AiServiceException.class)
+    public ResponseEntity<ErrorDto> handleAiFailure(AiFailure.AiServiceException ex) {
+        log.error("AI service failure ({}): {}", ex.code(), ex.getCause() != null ? ex.getCause().getMessage() : ex.getMessage(), ex);
+        return aiFailure(ex);
+    }
+
+    @ExceptionHandler(LangChain4jException.class)
+    public ResponseEntity<ErrorDto> handleLangChain4j(LangChain4jException ex) {
+        return handleAiFailure(AiFailure.wrap(ex));
+    }
+
+    private static ResponseEntity<ErrorDto> aiFailure(AiFailure.AiServiceException ex) {
+        ErrorDto error = new ErrorDto();
+        error.setMessage(ex.getMessage());
+        error.setCode(ex.code().getValue());
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(error);
     }
 
     @ExceptionHandler(RestClientException.class)

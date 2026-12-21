@@ -1,6 +1,7 @@
 package fr.seblaporte.kitchenvault.service;
 
 import fr.seblaporte.kitchenvault.ai.planner.RecipeProfile;
+import fr.seblaporte.kitchenvault.ai.service.EmbeddingIndexRunStore;
 import fr.seblaporte.kitchenvault.config.AiProperties;
 import fr.seblaporte.kitchenvault.entity.SyncStatus;
 import fr.seblaporte.kitchenvault.repository.CollectionRepository;
@@ -25,6 +26,7 @@ public class StatsService {
     private final SyncRunRepository syncRunRepository;
     private final MealPlanEntryRepository mealPlanEntryRepository;
     private final AiProperties aiProperties;
+    private final EmbeddingIndexRunStore embeddingIndexRunStore;
     private final Clock clock;
 
     @Autowired
@@ -33,20 +35,22 @@ public class StatsService {
             CollectionRepository collectionRepository,
             SyncRunRepository syncRunRepository,
             MealPlanEntryRepository mealPlanEntryRepository,
-            AiProperties aiProperties
+            AiProperties aiProperties,
+            EmbeddingIndexRunStore embeddingIndexRunStore
     ) {
         this(recipeRepository, collectionRepository, syncRunRepository, mealPlanEntryRepository, aiProperties,
-                Clock.systemDefaultZone());
+                embeddingIndexRunStore, Clock.systemDefaultZone());
     }
 
     StatsService(RecipeRepository recipeRepository, CollectionRepository collectionRepository,
                  SyncRunRepository syncRunRepository, MealPlanEntryRepository mealPlanEntryRepository,
-                 AiProperties aiProperties, Clock clock) {
+                 AiProperties aiProperties, EmbeddingIndexRunStore embeddingIndexRunStore, Clock clock) {
         this.recipeRepository = recipeRepository;
         this.collectionRepository = collectionRepository;
         this.syncRunRepository = syncRunRepository;
         this.mealPlanEntryRepository = mealPlanEntryRepository;
         this.aiProperties = aiProperties;
+        this.embeddingIndexRunStore = embeddingIndexRunStore;
         this.clock = clock;
     }
 
@@ -54,7 +58,10 @@ public class StatsService {
     static final int VARIETY_WINDOW_DAYS = 56;
 
     public record AdminStats(long recipeCount, long collectionCount, Instant lastSuccessfulSyncAt,
-                             PlannerVariety plannerVariety) {}
+                             PlannerVariety plannerVariety, EmbeddingIndexStatus embeddingIndex) {}
+
+    /** Index vectoriel par rapport au catalogue, et dernière indexation (null si jamais lancée). */
+    public record EmbeddingIndexStatus(long indexedRecipes, long recipeCount, EmbeddingIndexRunStore.Run lastRun) {}
 
     public record PlannerVariety(int windowDays, long plannedMeals, long distinctRecipes, long mealCatalogSize) {}
 
@@ -66,7 +73,10 @@ public class StatsService {
                 .map(run -> run.getCompletedAt())
                 .orElse(null);
 
-        return new AdminStats(recipeCount, collectionCount, lastSuccessfulSyncAt, plannerVariety());
+        EmbeddingIndexStatus embeddingIndex = new EmbeddingIndexStatus(
+                embeddingIndexRunStore.countIndexedRecipes(), recipeCount,
+                embeddingIndexRunStore.latest().orElse(null));
+        return new AdminStats(recipeCount, collectionCount, lastSuccessfulSyncAt, plannerVariety(), embeddingIndex);
     }
 
     private PlannerVariety plannerVariety() {

@@ -88,10 +88,6 @@
             <groupId>dev.langchain4j</groupId>
             <artifactId>langchain4j</artifactId>
         </dependency>
-        <dependency>
-            <groupId>dev.langchain4j</groupId>
-            <artifactId>langchain4j-agentic</artifactId>
-        </dependency>
         <!-- OVH AI Endpoints use OpenAI-compatible API -->
         <dependency>
             <groupId>dev.langchain4j</groupId>

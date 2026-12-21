@@ -10,6 +10,7 @@ import fr.seblaporte.kitchenvault.ai.agent.WeeklyPlanAgentResult;
 import fr.seblaporte.kitchenvault.ai.agent.WeeklyPlanAgentResult.AgentAction;
 import fr.seblaporte.kitchenvault.ai.agent.WeeklyPlanAgentResult.MealSlotAssignment;
 import fr.seblaporte.kitchenvault.ai.planner.CandidateRequest;
+import fr.seblaporte.kitchenvault.ai.planner.IngredientMatcher;
 import fr.seblaporte.kitchenvault.ai.planner.PlannerConstraints;
 import fr.seblaporte.kitchenvault.ai.planner.RecipeCandidate;
 import fr.seblaporte.kitchenvault.ai.planner.RecipeCandidateFormatter;
@@ -28,7 +29,7 @@ import fr.seblaporte.kitchenvault.repository.WeeklyPlanSessionRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionOperations;
 
 import java.time.Instant;
 import java.time.LocalDate;
@@ -49,8 +50,6 @@ public class WeeklyMealPlanService {
 
     private static final Logger log = LoggerFactory.getLogger(WeeklyMealPlanService.class);
 
-    /** Marks the start of the free-text user message inside the enriched prompt. */
-    public static final String USER_MESSAGE_MARKER = "[Message utilisateur]\n";
     static final String CANDIDATES_MARKER = "[Recettes candidates]";
 
     /**
@@ -68,6 +67,7 @@ public class WeeklyMealPlanService {
     private final RecipeCandidateSelector candidateSelector;
     private final PlannerIntentAgent intentAgent;
     private final AiProperties.PlannerProperties plannerProperties;
+    private final TransactionOperations transactions;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     public WeeklyMealPlanService(WeeklyMealPlanAgent agent,
@@ -77,7 +77,8 @@ public class WeeklyMealPlanService {
                                  RecipeListService recipeListService,
                                  RecipeCandidateSelector candidateSelector,
                                  PlannerIntentAgent intentAgent,
-                                 AiProperties aiProperties) {
+                                 AiProperties aiProperties,
+                                 TransactionOperations transactions) {
         this.agent = agent;
         this.sessionRepository = sessionRepository;
         this.mealPlanService = mealPlanService;
@@ -86,28 +87,86 @@ public class WeeklyMealPlanService {
         this.candidateSelector = candidateSelector;
         this.intentAgent = intentAgent;
         this.plannerProperties = aiProperties.planner();
+        this.transactions = transactions;
     }
 
-    @Transactional
+    /**
+     * Un tour de conversation, en trois temps pour ne jamais tenir de connexion JDBC pendant un
+     * appel LLM (plusieurs secondes chacun) : extraction d'intention hors transaction, préparation
+     * courte (session, planning, candidates), planification LLM hors transaction, puis application
+     * du résultat dans une seconde transaction.
+     */
     public WeeklyPlanChatResponse processChat(WeeklyPlanChatRequest request) {
         if (recipeRepository.count() == 0) {
             throw new EmptyRecipeBaseException(
                     "Vous n'avez pas encore de recettes dans votre base. Ajoutez des recettes pour utiliser la planification IA.");
         }
 
+        // Confirming or rejecting pending changes needs no LLM: done in code, deterministically.
+        String command = request.getMessage() == null ? "" : request.getMessage().strip().toLowerCase(Locale.ROOT);
+        if (command.equals("confirm") || command.equals("reject")) {
+            WeeklyPlanChatResponse resolved = transactions.execute(status ->
+                    resolvePendingChanges(request.getSessionId(), command.equals("confirm")));
+            if (resolved != null) {
+                return resolved;
+            }
+        }
+
+        PlannerConstraints requestConstraints = PlannerConstraints.from(request.getConstraints());
+        // Extracted once per session (constraints are only sent on the first turn): the free-text
+        // remarks don't change afterwards.
+        PlannerIntent requestIntent = requestConstraints != null ? extractIntent(requestConstraints.intentSource()) : null;
+        PlannerIntent turnIntent = isCommand(request.getMessage()) ? null : extractIntent(request.getMessage());
+
+        TurnPreparation turn = transactions.execute(status ->
+                prepareTurn(request, requestConstraints, requestIntent, turnIntent));
+
+        WeeklyPlanAgentResult result;
+        try {
+            result = agent.chat(request.getSessionId(), turn.context(), request.getMessage());
+        } catch (Exception e) {
+            log.error("Weekly meal plan agent error for session {}: {}", request.getSessionId(), e.getMessage(), e);
+            throw e;
+        }
+
+        return transactions.execute(status -> applyResult(request, turn, result));
+    }
+
+    /**
+     * Applies (CONFIRM) or discards (REJECT) the pending changes of the session; {@code null} when
+     * there are none, the message then goes to the LLM like any other.
+     */
+    private WeeklyPlanChatResponse resolvePendingChanges(String sessionId, boolean confirm) {
+        WeeklyPlanSession session = sessionRepository.findById(sessionId).orElse(null);
+        if (session == null || deserializePending(session.getPendingChanges()).isEmpty()) {
+            return null;
+        }
+        if (confirm) {
+            applyPendingChanges(session);
+            return new WeeklyPlanChatResponse().reply("✅ C'est noté, le planning est mis à jour.");
+        }
+        session.setPendingChanges(null);
+        session.setLastActiveAt(Instant.now());
+        sessionRepository.save(session);
+        return new WeeklyPlanChatResponse()
+                .reply("D'accord, je garde le planning actuel. Que souhaitez-vous changer ?")
+                .quickActions(List.of(new QuickActionDto().label("Proposer autre chose").action("Proposer autre chose")));
+    }
+
+    /** What the planning call needs, prepared in a short transaction. */
+    private record TurnPreparation(List<MealPlanEntry> currentPlan, List<RecipeCandidate> candidates, String context) {}
+
+    private TurnPreparation prepareTurn(WeeklyPlanChatRequest request, PlannerConstraints requestConstraints,
+                                        PlannerIntent requestIntent, PlannerIntent turnIntent) {
         WeeklyPlanSession session = sessionRepository.findById(request.getSessionId())
                 .orElseGet(() -> new WeeklyPlanSession(request.getSessionId(), request.getWeekStart()));
         session.setLastActiveAt(Instant.now());
-        PlannerConstraints requestConstraints = PlannerConstraints.from(request.getConstraints());
         if (requestConstraints != null) {
-            // Extracted once per session: the free-text remarks don't change afterwards.
-            requestConstraints = requestConstraints.withIntent(extractIntent(requestConstraints.intentSource()));
-            session.setConstraints(serialize(requestConstraints));
+            session.setConstraints(serialize(requestConstraints.withIntent(requestIntent)));
         }
         sessionRepository.save(session);
         PlannerConstraints constraints = deserializeConstraints(session.getConstraints());
 
-        PlannerIntent turnIntent = isCommand(request.getMessage()) ? null : extractIntent(request.getMessage());
         PlannerIntent baseIntent = constraints != null && constraints.intent() != null ? constraints.intent() : PlannerIntent.EMPTY;
         PlannerIntent intent = baseIntent.mergedWith(turnIntent);
         if (turnIntent != null && (!turnIntent.excludedIngredients().isEmpty() || turnIntent.maxTotalMinutes() != null)) {
@@ -122,18 +181,17 @@ public class WeeklyMealPlanService {
 
         List<MealPlanEntry> currentPlan = mealPlanService.getWeekPlan(request.getWeekStart());
         List<RecipeCandidate> candidates = selectCandidates(request, session, constraints, intent, turnIntent, currentPlan);
-        String enrichedMessage = buildEnrichedMessage(request, session, constraints, currentPlan, candidates);
+        // Formatted here: candidate lines read lazy associations (categories, ingredients).
+        String context = buildContext(request, session, constraints, currentPlan, candidates);
+        return new TurnPreparation(currentPlan, candidates, context);
+    }
 
-        WeeklyPlanAgentResult result;
-        try {
-            result = agent.chat(request.getSessionId(), enrichedMessage);
-        } catch (Exception e) {
-            log.error("Weekly meal plan agent error for session {}: {}", request.getSessionId(), e.getMessage(), e);
-            throw e;
-        }
-
-        // Reload session after agent call (memory store may have updated it externally)
-        session = sessionRepository.findById(request.getSessionId()).orElseThrow();
+    private WeeklyPlanChatResponse applyResult(WeeklyPlanChatRequest request, TurnPreparation turn,
+                                               WeeklyPlanAgentResult result) {
+        List<MealPlanEntry> currentPlan = turn.currentPlan();
+        List<RecipeCandidate> candidates = turn.candidates();
+        // Fresh state: the preparation transaction is over.
+        WeeklyPlanSession session = sessionRepository.findById(request.getSessionId()).orElseThrow();
 
         // Process action on pending changes
         if (result.action() == AgentAction.APPLY_PENDING) {
@@ -270,8 +328,14 @@ public class WeeklyMealPlanService {
             LocalDate date = parseDate(a.date());
             MealType mealType = parseMealType(a.mealType());
             boolean inWeek = date != null && !date.isBefore(weekStart) && !date.isAfter(weekStart.plusDays(6));
-            if (name == null || !inWeek || mealType == null
-                    || !seenRecipes.add(a.recipeId()) || !seenSlots.add(date + "/" + mealType)) {
+            String rejection = name == null ? "recipe not offered this turn"
+                    : !inWeek ? "date outside the week"
+                    : mealType == null ? "unknown meal type"
+                    : !seenRecipes.add(a.recipeId()) ? "recipe placed twice"
+                    : !seenSlots.add(date + "/" + mealType) ? "slot filled twice"
+                    : null;
+            if (rejection != null) {
+                log.debug("Dropped meal assignment {}: {}", a, rejection);
                 continue;
             }
             // Trust our own name for the recipe, not the one the LLM wrote.
@@ -288,12 +352,16 @@ public class WeeklyMealPlanService {
         }
     }
 
-    private static MealType parseMealType(String value) {
-        try {
-            return value == null ? null : MealType.valueOf(value.strip().toUpperCase(Locale.ROOT));
-        } catch (IllegalArgumentException e) {
+    /** LUNCH or DINNER; the French labels the LLM sometimes copies from the context are accepted too. */
+    static MealType parseMealType(String value) {
+        if (value == null) {
             return null;
         }
+        return switch (IngredientMatcher.normalize(value)) {
+            case "lunch", "dejeuner" -> MealType.LUNCH;
+            case "dinner", "diner" -> MealType.DINNER;
+            default -> null;
+        };
     }
 
     private List<RecipeCandidate> selectCandidates(WeeklyPlanChatRequest request, WeeklyPlanSession session,
@@ -325,12 +393,15 @@ public class WeeklyMealPlanService {
         sessionRepository.save(session);
     }
 
-    private String buildEnrichedMessage(WeeklyPlanChatRequest request, WeeklyPlanSession session,
-                                        PlannerConstraints constraints, List<MealPlanEntry> currentPlan,
-                                        List<RecipeCandidate> candidates) {
+    /**
+     * Contexte du tour, passé dans le message système de l'agent : la mémoire de conversation
+     * n'en garde que la dernière version (jamais d'anciennes listes de candidates).
+     */
+    private String buildContext(WeeklyPlanChatRequest request, WeeklyPlanSession session,
+                                PlannerConstraints constraints, List<MealPlanEntry> currentPlan,
+                                List<RecipeCandidate> candidates) {
         StringBuilder sb = new StringBuilder();
         sb.append("[Contexte de session]\n");
-        sb.append("sessionId: ").append(request.getSessionId()).append("\n");
         sb.append("weekStart: ").append(request.getWeekStart()).append("\n");
         sb.append("initialDone: ").append(session.isInitialDone()).append("\n\n");
 
@@ -340,8 +411,8 @@ public class WeeklyMealPlanService {
             String lunch = findSlot(currentPlan, date, MealType.LUNCH);
             String dinner = findSlot(currentPlan, date, MealType.DINNER);
             sb.append(date.getDayOfWeek()).append(" ").append(date)
-                    .append(" | Déjeuner: ").append(lunch)
-                    .append(" | Dîner: ").append(dinner).append("\n");
+                    .append(" | LUNCH: ").append(lunch)
+                    .append(" | DINNER: ").append(dinner).append("\n");
         }
         sb.append("\n");
 
@@ -354,9 +425,7 @@ public class WeeklyMealPlanService {
         // rotation over recently planned recipes, session memory and weighted random draw.
         // The LLM only arranges them into the week — it must not pick anything else.
         sb.append(CANDIDATES_MARKER).append("\n");
-        sb.append(RecipeCandidateFormatter.format(candidates)).append("\n");
-
-        sb.append(USER_MESSAGE_MARKER).append(request.getMessage());
+        sb.append(RecipeCandidateFormatter.format(candidates));
         return sb.toString();
     }
 

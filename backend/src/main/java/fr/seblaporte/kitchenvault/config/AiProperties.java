@@ -11,6 +11,7 @@ import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.PositiveOrZero;
+import java.time.Duration;
 import java.util.List;
 
 @ConfigurationProperties(prefix = "ai")
@@ -22,18 +23,54 @@ public record AiProperties(
         @Valid @NotNull PlannerProperties planner
 ) {
 
+    /**
+     * Modèle de chat (OVH AI Endpoints, API compatible OpenAI).
+     *
+     * @param timeout          durée maximale d'un appel (défaut 120 s)
+     * @param maxRetries       relances en cas d'erreur transitoire (défaut 2)
+     * @param logRequests      journalise prompts et réponses complets : à réserver au profil {@code dev}
+     * @param strictJsonSchema impose la sortie structurée via {@code response_format: json_schema} strict
+     * @param reasoningEffort  effort de raisonnement des modèles qui le supportent (low, medium, high) ;
+     *                         vide : valeur par défaut du modèle
+     */
     public record OvhProperties(
             String apiKey,
             @NotBlank String modelName,
-            @NotBlank String baseUrl
-    ) {}
+            @NotBlank String baseUrl,
+            Duration timeout,
+            @PositiveOrZero Integer maxRetries,
+            boolean logRequests,
+            boolean strictJsonSchema,
+            String reasoningEffort
+    ) {
+        public OvhProperties {
+            timeout = timeout == null ? Duration.ofSeconds(120) : timeout;
+            maxRetries = maxRetries == null ? 2 : maxRetries;
+            reasoningEffort = reasoningEffort == null || reasoningEffort.isBlank() ? null : reasoningEffort.strip();
+        }
+    }
 
+    /**
+     * Modèle d'embeddings (OVH AI Endpoints).
+     *
+     * @param timeout     durée maximale d'un appel (défaut 60 s)
+     * @param maxRetries  relances en cas d'erreur transitoire (défaut 2)
+     * @param logRequests journalise requêtes et réponses complètes : à réserver au profil {@code dev}
+     */
     public record OvhEmbeddingProperties(
             String apiKey,
             @NotBlank String modelName,
             @NotBlank String baseUrl,
-            int dimension
-    ) {}
+            int dimension,
+            Duration timeout,
+            @PositiveOrZero Integer maxRetries,
+            boolean logRequests
+    ) {
+        public OvhEmbeddingProperties {
+            timeout = timeout == null ? Duration.ofSeconds(60) : timeout;
+            maxRetries = maxRetries == null ? 2 : maxRetries;
+        }
+    }
 
     public record ShoppingListProperties(
             @NotNull List<String> basicNecessities

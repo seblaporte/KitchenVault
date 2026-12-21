@@ -23,7 +23,7 @@ public record WeeklyPlanAgentResult(
         @Description("action à exécuter sur les changements en attente. " +
                 "APPLY_PENDING si l'utilisateur confirme les modifications proposées. " +
                 "CLEAR_PENDING si l'utilisateur refuse les modifications proposées. " +
-                "null sinon.")
+                "NONE dans tous les autres cas.")
         AgentAction action
 ) {
     @Description("action rapide contextuelle")
@@ -40,7 +40,7 @@ public record WeeklyPlanAgentResult(
             @Description("date au format YYYY-MM-DD")
             String date,
 
-            @Description("LUNCH ou DINNER")
+            @Description("créneau, exactement LUNCH (déjeuner) ou DINNER (dîner), en anglais")
             String mealType,
 
             @Description("identifiant UUID de la recette dans KitchenVault")
@@ -50,7 +50,12 @@ public record WeeklyPlanAgentResult(
             String recipeName
     ) {}
 
+    /**
+     * {@code NONE} est explicite : en sortie structurée stricte, une énumération n'admet pas
+     * {@code null} et le modèle serait forcé de choisir une action à chaque tour.
+     */
     public enum AgentAction {
+        NONE,
         APPLY_PENDING,
         CLEAR_PENDING
     }

@@ -31,11 +31,24 @@ ai:
     api-key: ${OVH_AI_ENDPOINTS_ACCESS_TOKEN:}
     model-name: gpt-oss-120b
     base-url: https://oai.endpoints.kepler.ai.cloud.ovh.net/v1
+    timeout: 120s
+    max-retries: 2
+    # Prompts et réponses complets dans les logs : activé seulement en profil dev.
+    log-requests: false
+    # Sortie structurée imposée par le fournisseur (response_format json_schema strict).
+    strict-json-schema: true
+    # Effort de raisonnement de gpt-oss (low, medium, high ; vide : défaut du modèle, medium).
+    # low : génération ~2x plus rapide et modifications en ~7 s au lieu de ~30 s, sans régression
+    # sur le jeu d'évaluation (WeeklyPlannerEvaluation, 6/6 sur deux passages, décembre 2026).
+    reasoning-effort: low
   ovh-embedding:
     api-key: ${OVH_AI_ENDPOINTS_ACCESS_TOKEN:}
     model-name: bge-m3
     base-url: https://oai.endpoints.kepler.ai.cloud.ovh.net/v1
     dimension: 1024
+    timeout: 60s
+    max-retries: 2
+    log-requests: false
   planner:
     # Fenêtre (jours, avant et après la semaine planifiée) pendant laquelle une recette déjà
     # planifiée n'est plus proposée — favoris compris. Relâchée seulement si le catalogue manque.

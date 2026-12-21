@@ -45,19 +45,11 @@ record RecipeSuggestionResult(
 
 `ChatDelegate.chatRecipe()` résout ensuite chaque `recipeId` en `RecipeSummaryDto` via `RecipeService`/`RecipeMapper` (les IDs qui ne correspondent à aucune recette existante sont silencieusement ignorés).
 
-== Particularité : une seule conversation active à la fois
+== Une mémoire par conversation
 
-`ChatDelegate` garde un unique champ `lastSessionId` au niveau du composant (pas par utilisateur). Dès qu'un `sessionId` différent du précédent est reçu, `chatMemoryStore.deleteAllMessages()` est appelé — c'est-à-dire que *tout* l'historique en base (`chat_message`) est purgé, pas seulement celui de l'ancienne session :
+La modale génère un nouveau `sessionId` à chaque ouverture (`randomUUID()`, la modale étant recréée par un `@if`). La mémoire de LangChain4J est isolée par `sessionId` : une nouvelle conversation part donc d'une mémoire vide sans rien effacer. Les messages anciens sont purgés par `ChatSessionCleanupService`.
 
-[source,java]
-----
-if (!sessionId.equals(lastSessionId)) {
-    chatMemoryStore.deleteAllMessages();
-    lastSessionId = sessionId;
-}
-----
-
-En pratique, ce comportement est sans conséquence visible car ce chat est ouvert dans une modale mono-utilisateur, mono-session à la fois côté frontend — mais il est important de le documenter tel quel : contrairement au planificateur hebdomadaire (une ligne `weekly_plan_session` par conversation, isolées les unes des autres), ce chat ne supporte pas plusieurs conversations `RecipeSuggestionAgent` concurrentes sur la même instance backend.
+NOTE: Jusqu'à l'issue #31, `ChatDelegate` purgeait *toute* la table `chat_message` dès qu'un nouveau `sessionId` arrivait, ce qui effaçait aussi la mémoire d'une planification hebdomadaire en cours.
 
 == Contrat REST
 
@@ -80,7 +72,7 @@ En pratique, ce comportement est sans conséquence visible car ce chat est ouver
 |Recettes résolues à partir des `recipeIds` retournés par l'agent.
 |===
 
-Erreur : `503` si l'appel au LLM échoue.
+Erreur : `503` si l'appel au LLM échoue, avec `ErrorDto.code` (`AI_AUTHENTICATION_FAILED`, `AI_UNAVAILABLE` ou `AI_ERROR`) pour un message dédié côté front.
 
 == Flux d'une requête
 
@@ -101,10 +93,6 @@ participant "RecipeService" as Svc
 
 Utilisateur -> UI : "un plat réconfortant\npour un dimanche d'hiver"
 UI -> HTTP : POST /chat/recipe { sessionId, message }
-
-alt nouvelle session (sessionId ≠ lastSessionId)
-  HTTP -> HTTP : chatMemoryStore.deleteAllMessages()
-end
 
 HTTP -> AI : suggestRecipes(sessionId, message)
 AI -> RAG : retrieve(message)

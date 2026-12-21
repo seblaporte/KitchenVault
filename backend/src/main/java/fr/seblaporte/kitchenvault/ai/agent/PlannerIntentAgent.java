@@ -1,6 +1,5 @@
 package fr.seblaporte.kitchenvault.ai.agent;
 
-import dev.langchain4j.agentic.Agent;
 import dev.langchain4j.service.SystemMessage;
 import dev.langchain4j.service.UserMessage;
 
@@ -24,6 +23,5 @@ public interface PlannerIntentAgent {
             - maxTotalMinutes : seulement si TOUS les repas doivent respecter une durée ("rien de plus de
               30 minutes", "que des plats rapides" → 30). null si cela ne vise que certains jours.
             """)
-    @Agent(description = "Extrait l'envie, les exclusions et la durée maximale d'une demande de planification")
     PlannerIntent extract(@UserMessage String request);
 }

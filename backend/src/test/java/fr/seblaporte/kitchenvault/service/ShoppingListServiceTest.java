@@ -1,8 +1,12 @@
 package fr.seblaporte.kitchenvault.service;
 
-import fr.seblaporte.kitchenvault.ai.agent.ShoppingListConsolidationAgent;
-import fr.seblaporte.kitchenvault.ai.agent.ShoppingListConsolidationResult;
-import fr.seblaporte.kitchenvault.ai.agent.ShoppingListConsolidationResult.ConsolidatedItem;
+import dev.langchain4j.exception.AuthenticationException;
+import fr.seblaporte.kitchenvault.ai.agent.IngredientCategorizationAgent;
+import fr.seblaporte.kitchenvault.ai.agent.IngredientCategorizationResult;
+import fr.seblaporte.kitchenvault.ai.agent.IngredientCategorizationResult.CategorizedIngredient;
+import fr.seblaporte.kitchenvault.ai.error.AiFailure;
+import fr.seblaporte.kitchenvault.generated.model.AiErrorCode;
+import fr.seblaporte.kitchenvault.service.shopping.IngredientCategoryCache;
 import fr.seblaporte.kitchenvault.config.AiProperties;
 import fr.seblaporte.kitchenvault.entity.*;
 import fr.seblaporte.kitchenvault.repository.RecipeRepository;
@@ -11,9 +15,9 @@ import fr.seblaporte.kitchenvault.repository.ShoppingListRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.transaction.support.TransactionOperations;
 
 import fr.seblaporte.kitchenvault.entity.Ingredient;
 import fr.seblaporte.kitchenvault.entity.IngredientGroup;
@@ -26,8 +30,8 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
@@ -38,15 +42,31 @@ class ShoppingListServiceTest {
     @Mock ShoppingListRepository shoppingListRepository;
     @Mock ShoppingListItemRepository shoppingListItemRepository;
     @Mock RecipeRepository recipeRepository;
-    @Mock ShoppingListConsolidationAgent consolidationAgent;
+    @Mock IngredientCategorizationAgent categorizationAgent;
+    @Mock IngredientCategoryCache categoryCache;
     @Mock AiProperties aiProperties;
     @Mock AiProperties.ShoppingListProperties shoppingListProperties;
 
-    @InjectMocks ShoppingListService shoppingListService;
+    ShoppingListService shoppingListService;
+
+    @BeforeEach
+    void setUp() {
+        shoppingListService = new ShoppingListService(shoppingListRepository, shoppingListItemRepository,
+                recipeRepository, categorizationAgent, categoryCache, aiProperties,
+                TransactionOperations.withoutTransaction());
+    }
 
     private void stubAiProperties() {
         when(aiProperties.shoppingList()).thenReturn(shoppingListProperties);
         when(shoppingListProperties.basicNecessities()).thenReturn(List.of("sel", "poivre", "farine"));
+    }
+
+    private void stubSelection(ShoppingList list, Recipe... recipes) {
+        when(shoppingListRepository.findTopByOrderByCreatedAtAsc()).thenReturn(Optional.of(list));
+        for (Recipe recipe : recipes) {
+            when(recipeRepository.findById(recipe.getId())).thenReturn(Optional.of(recipe));
+        }
+        when(shoppingListRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
     }
 
     // ─── getOrCreateActiveList ────────────────────────────────────────────────
@@ -180,177 +200,115 @@ class ShoppingListServiceTest {
         assertThatThrownBy(() -> shoppingListService.consolidate())
                 .isInstanceOf(ShoppingListService.EmptySelectionException.class);
 
-        verifyNoInteractions(consolidationAgent);
+        verifyNoInteractions(categorizationAgent, categoryCache);
     }
 
     @Test
-    void consolidate_callsAgentAndSavesItems() {
+    void consolidate_mergesSumsAndFiltersInCode_andAsksTheLlmOnlyForUnknownCategories() {
         stubAiProperties();
         ShoppingList list = new ShoppingList();
-        Recipe recipe = makeRecipe("r-1", "Tarte");
-        list.getRecipes().add(new ShoppingListRecipe(list, recipe));
-        when(shoppingListRepository.findTopByOrderByCreatedAtAsc()).thenReturn(Optional.of(list));
-        when(recipeRepository.findById("r-1")).thenReturn(Optional.of(recipe));
-        when(consolidationAgent.consolidate(anyString())).thenReturn(
-                new ShoppingListConsolidationResult(List.of(
-                        new ConsolidatedItem("oeufs", "3 pièces", ShoppingCategory.DAIRY, null),
-                        new ConsolidatedItem("lait", "500ml", ShoppingCategory.DAIRY, null)
-                ))
-        );
-        when(shoppingListRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+        Recipe tarte = recipeWithIngredients("r-1", "Tarte",
+                "d'œufs", "3", "de farine", "200 g", "de carottes", "150 g");
+        Recipe quiche = recipeWithIngredients("r-2", "Quiche",
+                "d'œufs", "2", "du sel", "1 pincée", "de crème", "20 cl");
+        list.getRecipes().add(new ShoppingListRecipe(list, tarte));
+        list.getRecipes().add(new ShoppingListRecipe(list, quiche));
+        stubSelection(list, tarte, quiche);
+        // "carotte" is already known: only eggs and cream go to the LLM.
+        when(categoryCache.findAll(any())).thenReturn(Map.of("carotte", ShoppingCategory.PRODUCE));
+        when(categorizationAgent.categorize(anyString())).thenReturn(new IngredientCategorizationResult(List.of(
+                new CategorizedIngredient(1, ShoppingCategory.DAIRY),
+                new CategorizedIngredient(2, ShoppingCategory.DAIRY))));
 
         ShoppingList result = shoppingListService.consolidate();
 
-        assertThat(result.getItems()).hasSize(2);
-        assertThat(result.getItems()).extracting("name").containsExactlyInAnyOrder("oeufs", "lait");
+        assertThat(result.getItems())
+                .extracting(ShoppingListItem::getName, ShoppingListItem::getQuantity, ShoppingListItem::getCategory)
+                .containsExactly(
+                        tuple("Œufs", "5", ShoppingCategory.DAIRY),
+                        tuple("Carottes", "150 g", ShoppingCategory.PRODUCE),
+                        tuple("Crème", "200 ml", ShoppingCategory.DAIRY));
+        ShoppingListItem eggs = result.getItems().iterator().next();
+        assertThat(eggs.getSourceRecipeIds()).containsExactly("r-1", "r-2");
+        assertThat(eggs.getSourceRecipeNames()).containsEntry("r-1", "Tarte").containsEntry("r-2", "Quiche");
+        verify(categorizationAgent).categorize("1. Œufs\n2. Crème\n");
+        verify(categoryCache).saveAll(Map.of("oeuf", ShoppingCategory.DAIRY, "creme", ShoppingCategory.DAIRY));
         assertThat(result.getConsolidatedAt()).isNotNull();
-        verify(consolidationAgent).consolidate(anyString());
+        assertThat(result.getRecipes()).allMatch(ShoppingListRecipe::isConsolidated);
+    }
+
+    @Test
+    void consolidate_whenEveryCategoryIsCached_doesNotCallTheLlm() {
+        stubAiProperties();
+        ShoppingList list = new ShoppingList();
+        Recipe tarte = recipeWithIngredients("r-1", "Tarte", "de carottes", "150 g");
+        list.getRecipes().add(new ShoppingListRecipe(list, tarte));
+        stubSelection(list, tarte);
+        when(categoryCache.findAll(any())).thenReturn(Map.of("carotte", ShoppingCategory.PRODUCE));
+
+        ShoppingList result = shoppingListService.consolidate();
+
+        assertThat(result.getItems()).singleElement().extracting(ShoppingListItem::getCategory)
+                .isEqualTo(ShoppingCategory.PRODUCE);
+        verifyNoInteractions(categorizationAgent);
+    }
+
+    @Test
+    void consolidate_ignoresUnknownRefsFromTheLlm_andDefaultsMissingOnesToOther() {
+        stubAiProperties();
+        ShoppingList list = new ShoppingList();
+        Recipe tarte = recipeWithIngredients("r-1", "Tarte", "de carottes", "150 g", "de crème", "20 cl");
+        list.getRecipes().add(new ShoppingListRecipe(list, tarte));
+        stubSelection(list, tarte);
+        when(categoryCache.findAll(any())).thenReturn(Map.of());
+        when(categorizationAgent.categorize(anyString())).thenReturn(new IngredientCategorizationResult(List.of(
+                new CategorizedIngredient(1, ShoppingCategory.PRODUCE),
+                new CategorizedIngredient(7, ShoppingCategory.MEAT),
+                new CategorizedIngredient(2, null))));
+
+        ShoppingList result = shoppingListService.consolidate();
+
+        assertThat(result.getItems()).extracting(ShoppingListItem::getCategory)
+                .containsExactly(ShoppingCategory.PRODUCE, ShoppingCategory.OTHER);
+        verify(categoryCache).saveAll(Map.of("carotte", ShoppingCategory.PRODUCE));
     }
 
     @Test
     void consolidate_replacesConsolidatedItemsButKeepsCustom() {
         stubAiProperties();
         ShoppingList list = new ShoppingList();
-        Recipe recipe = makeRecipe("r-1", "Tarte");
+        Recipe recipe = recipeWithIngredients("r-1", "Tarte", "d'œufs", "2");
         list.getRecipes().add(new ShoppingListRecipe(list, recipe));
-
         ShoppingListItem customItem = new ShoppingListItem(list, "Pain de campagne", null, ShoppingCategory.BAKERY, List.of(), Map.of(), 0);
         customItem.setCustom(true);
         ShoppingListItem oldConsolidated = new ShoppingListItem(list, "Beurre", "100g", ShoppingCategory.DAIRY, List.of("r-1"), Map.of(), 1);
         list.getItems().addAll(List.of(customItem, oldConsolidated));
-
-        when(shoppingListRepository.findTopByOrderByCreatedAtAsc()).thenReturn(Optional.of(list));
-        when(recipeRepository.findById("r-1")).thenReturn(Optional.of(recipe));
-        when(consolidationAgent.consolidate(anyString())).thenReturn(
-                new ShoppingListConsolidationResult(List.of(
-                        new ConsolidatedItem("oeufs", "2", ShoppingCategory.DAIRY, null)
-                ))
-        );
-        when(shoppingListRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+        stubSelection(list, recipe);
+        when(categoryCache.findAll(any())).thenReturn(Map.of("oeuf", ShoppingCategory.DAIRY));
 
         ShoppingList result = shoppingListService.consolidate();
 
         assertThat(result.getItems()).hasSize(2);
         assertThat(result.getItems()).anyMatch(i -> i.isCustom() && i.getName().equals("Pain de campagne"));
-        assertThat(result.getItems()).anyMatch(i -> !i.isCustom() && i.getName().equals("oeufs"));
+        assertThat(result.getItems()).anyMatch(i -> !i.isCustom() && i.getName().equals("Œufs"));
     }
 
     @Test
-    void consolidate_skipsItemsWithNullOrBlankName() {
+    void consolidate_whenTheLlmFails_reportsTheCauseAndKeepsTheList() {
         stubAiProperties();
         ShoppingList list = new ShoppingList();
-        Recipe recipe = makeRecipe("r-1", "Tarte");
+        Recipe recipe = recipeWithIngredients("r-1", "Tarte", "d'œufs", "2");
         list.getRecipes().add(new ShoppingListRecipe(list, recipe));
         when(shoppingListRepository.findTopByOrderByCreatedAtAsc()).thenReturn(Optional.of(list));
         when(recipeRepository.findById("r-1")).thenReturn(Optional.of(recipe));
-        when(consolidationAgent.consolidate(anyString())).thenReturn(
-                new ShoppingListConsolidationResult(List.of(
-                        new ConsolidatedItem(null, "100g", ShoppingCategory.PRODUCE, null),
-                        new ConsolidatedItem("  ", "1", ShoppingCategory.PRODUCE, null),
-                        new ConsolidatedItem("carottes", "300g", ShoppingCategory.PRODUCE, null)
-                ))
-        );
-        when(shoppingListRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
-
-        ShoppingList result = shoppingListService.consolidate();
-
-        assertThat(result.getItems()).hasSize(1);
-        assertThat(result.getItems().iterator().next().getName()).isEqualTo("carottes");
-    }
-
-    @Test
-    void consolidate_marksAllRecipesAsConsolidated() {
-        stubAiProperties();
-        ShoppingList list = new ShoppingList();
-        Recipe r1 = makeRecipe("r-1", "Tarte");
-        Recipe r2 = makeRecipe("r-2", "Quiche");
-        ShoppingListRecipe sel1 = new ShoppingListRecipe(list, r1);
-        ShoppingListRecipe sel2 = new ShoppingListRecipe(list, r2);
-        list.getRecipes().addAll(List.of(sel1, sel2));
-
-        when(shoppingListRepository.findTopByOrderByCreatedAtAsc()).thenReturn(Optional.of(list));
-        when(recipeRepository.findById("r-1")).thenReturn(Optional.of(r1));
-        when(recipeRepository.findById("r-2")).thenReturn(Optional.of(r2));
-        when(consolidationAgent.consolidate(anyString())).thenReturn(
-                new ShoppingListConsolidationResult(List.of()));
-        when(shoppingListRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
-
-        shoppingListService.consolidate();
-
-        assertThat(sel1.isConsolidated()).isTrue();
-        assertThat(sel2.isConsolidated()).isTrue();
-    }
-
-    @Test
-    void consolidate_ingredientsTextIncludesExcludedList() {
-        stubAiProperties();
-        ShoppingList list = new ShoppingList();
-        Recipe recipe = makeRecipe("r-1", "Tarte");
-        list.getRecipes().add(new ShoppingListRecipe(list, recipe));
-        when(shoppingListRepository.findTopByOrderByCreatedAtAsc()).thenReturn(Optional.of(list));
-        when(recipeRepository.findById("r-1")).thenReturn(Optional.of(recipe));
-        when(consolidationAgent.consolidate(anyString())).thenReturn(
-                new ShoppingListConsolidationResult(List.of()));
-        when(shoppingListRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
-
-        shoppingListService.consolidate();
-
-        verify(consolidationAgent).consolidate(argThat(text ->
-                text.contains("sel") && text.contains("poivre") && text.contains("farine")
-        ));
-    }
-
-    @Test
-    void consolidate_whenAgentThrows_rethrowsException() {
-        stubAiProperties();
-        ShoppingList list = new ShoppingList();
-        Recipe recipe = makeRecipe("r-1", "Tarte");
-        list.getRecipes().add(new ShoppingListRecipe(list, recipe));
-        when(shoppingListRepository.findTopByOrderByCreatedAtAsc()).thenReturn(Optional.of(list));
-        when(recipeRepository.findById("r-1")).thenReturn(Optional.of(recipe));
-        when(consolidationAgent.consolidate(anyString())).thenThrow(new RuntimeException("AI error"));
+        when(categoryCache.findAll(any())).thenReturn(Map.of());
+        when(categorizationAgent.categorize(anyString()))
+                .thenThrow(new AuthenticationException("Forbidden: authentication failed."));
 
         assertThatThrownBy(() -> shoppingListService.consolidate())
-                .isInstanceOf(RuntimeException.class)
-                .hasMessage("AI error");
-    }
-
-    @Test
-    void consolidate_whenResultItemsIsNull_savesNoConsolidatedItems() {
-        stubAiProperties();
-        ShoppingList list = new ShoppingList();
-        Recipe recipe = makeRecipe("r-1", "Tarte");
-        list.getRecipes().add(new ShoppingListRecipe(list, recipe));
-        when(shoppingListRepository.findTopByOrderByCreatedAtAsc()).thenReturn(Optional.of(list));
-        when(recipeRepository.findById("r-1")).thenReturn(Optional.of(recipe));
-        when(consolidationAgent.consolidate(anyString())).thenReturn(
-                new ShoppingListConsolidationResult(null));
-        when(shoppingListRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
-
-        ShoppingList result = shoppingListService.consolidate();
-
-        assertThat(result.getItems()).isEmpty();
-    }
-
-    @Test
-    void consolidate_whenSourceRecipeIdsEmpty_fallsBackToAllRecipes() {
-        stubAiProperties();
-        ShoppingList list = new ShoppingList();
-        Recipe recipe = makeRecipe("r-1", "Tarte");
-        list.getRecipes().add(new ShoppingListRecipe(list, recipe));
-        when(shoppingListRepository.findTopByOrderByCreatedAtAsc()).thenReturn(Optional.of(list));
-        when(recipeRepository.findById("r-1")).thenReturn(Optional.of(recipe));
-        when(consolidationAgent.consolidate(anyString())).thenReturn(
-                new ShoppingListConsolidationResult(List.of(
-                        new ConsolidatedItem("farine", "200g", ShoppingCategory.GROCERY, null)
-                ))
-        );
-        when(shoppingListRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
-
-        ShoppingList result = shoppingListService.consolidate();
-
-        assertThat(result.getItems()).hasSize(1);
-        assertThat(result.getItems().iterator().next().getSourceRecipeIds()).containsExactly("r-1");
+                .isInstanceOfSatisfying(AiFailure.AiServiceException.class,
+                        e -> assertThat(e.code()).isEqualTo(AiErrorCode.AI_AUTHENTICATION_FAILED));
+        verify(shoppingListRepository, never()).save(any());
     }
 
     @Test
@@ -361,76 +319,13 @@ class ShoppingListServiceTest {
         list.getRecipes().add(new ShoppingListRecipe(list, recipe));
         when(shoppingListRepository.findTopByOrderByCreatedAtAsc()).thenReturn(Optional.of(list));
         when(recipeRepository.findById("r-deleted")).thenReturn(Optional.empty());
-        when(consolidationAgent.consolidate(anyString())).thenReturn(
-                new ShoppingListConsolidationResult(List.of()));
-        when(shoppingListRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
-
-        assertThatCode(() -> shoppingListService.consolidate()).doesNotThrowAnyException();
-        verify(consolidationAgent).consolidate(anyString());
-    }
-
-    @Test
-    void consolidate_whenCategoryIsNull_defaultsToOther() {
-        stubAiProperties();
-        ShoppingList list = new ShoppingList();
-        Recipe recipe = makeRecipe("r-1", "Tarte");
-        list.getRecipes().add(new ShoppingListRecipe(list, recipe));
-        when(shoppingListRepository.findTopByOrderByCreatedAtAsc()).thenReturn(Optional.of(list));
-        when(recipeRepository.findById("r-1")).thenReturn(Optional.of(recipe));
-        when(consolidationAgent.consolidate(anyString())).thenReturn(
-                new ShoppingListConsolidationResult(List.of(
-                        new ConsolidatedItem("oeufs", "3", null, null)
-                ))
-        );
+        when(categoryCache.findAll(any())).thenReturn(Map.of());
         when(shoppingListRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
 
         ShoppingList result = shoppingListService.consolidate();
 
-        assertThat(result.getItems()).hasSize(1);
-        assertThat(result.getItems().iterator().next().getCategory()).isEqualTo(ShoppingCategory.OTHER);
-    }
-
-    @Test
-    void consolidate_whenSourceRecipeIdsProvided_usesThem() {
-        stubAiProperties();
-        ShoppingList list = new ShoppingList();
-        Recipe r1 = makeRecipe("r-1", "Tarte");
-        Recipe r2 = makeRecipe("r-2", "Quiche");
-        list.getRecipes().add(new ShoppingListRecipe(list, r1));
-        list.getRecipes().add(new ShoppingListRecipe(list, r2));
-        when(shoppingListRepository.findTopByOrderByCreatedAtAsc()).thenReturn(Optional.of(list));
-        when(recipeRepository.findById("r-1")).thenReturn(Optional.of(r1));
-        when(recipeRepository.findById("r-2")).thenReturn(Optional.of(r2));
-        when(consolidationAgent.consolidate(anyString())).thenReturn(
-                new ShoppingListConsolidationResult(List.of(
-                        new ConsolidatedItem("oeufs", "3", ShoppingCategory.DAIRY, List.of("r-1"))
-                ))
-        );
-        when(shoppingListRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
-
-        ShoppingList result = shoppingListService.consolidate();
-
-        assertThat(result.getItems()).hasSize(1);
-        assertThat(result.getItems().iterator().next().getSourceRecipeIds()).containsExactly("r-1");
-    }
-
-    @Test
-    void consolidate_withRecipeHavingIngredients_includesThemInAgentPrompt() {
-        stubAiProperties();
-        ShoppingList list = new ShoppingList();
-        Recipe recipe = makeRecipeWithIngredients("r-1", "Tarte");
-        list.getRecipes().add(new ShoppingListRecipe(list, recipe));
-        when(shoppingListRepository.findTopByOrderByCreatedAtAsc()).thenReturn(Optional.of(list));
-        when(recipeRepository.findById("r-1")).thenReturn(Optional.of(recipe));
-        when(consolidationAgent.consolidate(anyString())).thenReturn(
-                new ShoppingListConsolidationResult(List.of()));
-        when(shoppingListRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
-
-        shoppingListService.consolidate();
-
-        verify(consolidationAgent).consolidate(argThat(text ->
-                text.contains("oeufs") && text.contains("3 pièces") && text.contains("farine")
-        ));
+        assertThat(result.getItems()).isEmpty();
+        verifyNoInteractions(categorizationAgent);
     }
 
     // ─── addCustomItem ────────────────────────────────────────────────────────
@@ -561,12 +456,14 @@ class ShoppingListServiceTest {
         return recipe;
     }
 
-    private Recipe makeRecipeWithIngredients(String id, String name) {
+    /** Ingredients as name/description pairs, as synced from Cookidoo ("de carottes", "150 g"). */
+    private Recipe recipeWithIngredients(String id, String name, String... nameAndDescription) {
         Recipe recipe = new Recipe(id);
         recipe.setName(name);
         IngredientGroup group = new IngredientGroup(recipe, null, 0);
-        group.getIngredients().add(new Ingredient("i-1", group, "oeufs", "3 pièces", 0));
-        group.getIngredients().add(new Ingredient("i-2", group, "farine", null, 1));
+        for (int i = 0; i < nameAndDescription.length; i += 2) {
+            group.getIngredients().add(new Ingredient(id + "-i" + i, group, nameAndDescription[i], nameAndDescription[i + 1], i));
+        }
         recipe.getIngredientGroups().add(group);
         return recipe;
     }

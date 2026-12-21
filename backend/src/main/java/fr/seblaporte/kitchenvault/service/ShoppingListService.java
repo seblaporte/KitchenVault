@@ -1,18 +1,25 @@
 package fr.seblaporte.kitchenvault.service;
 
-import fr.seblaporte.kitchenvault.ai.agent.ShoppingListConsolidationAgent;
-import fr.seblaporte.kitchenvault.ai.agent.ShoppingListConsolidationResult;
+import fr.seblaporte.kitchenvault.ai.agent.IngredientCategorizationAgent;
+import fr.seblaporte.kitchenvault.ai.agent.IngredientCategorizationResult;
+import fr.seblaporte.kitchenvault.ai.error.AiFailure;
 import fr.seblaporte.kitchenvault.config.AiProperties;
 import fr.seblaporte.kitchenvault.entity.*;
 import fr.seblaporte.kitchenvault.repository.RecipeRepository;
 import fr.seblaporte.kitchenvault.repository.ShoppingListItemRepository;
 import fr.seblaporte.kitchenvault.repository.ShoppingListRepository;
+import fr.seblaporte.kitchenvault.service.shopping.IngredientCategoryCache;
+import fr.seblaporte.kitchenvault.service.shopping.IngredientConsolidator;
+import fr.seblaporte.kitchenvault.service.shopping.IngredientConsolidator.ConsolidatedLine;
+import fr.seblaporte.kitchenvault.service.shopping.IngredientConsolidator.SourceIngredient;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionOperations;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -27,19 +34,25 @@ public class ShoppingListService {
     private final ShoppingListRepository shoppingListRepository;
     private final ShoppingListItemRepository shoppingListItemRepository;
     private final RecipeRepository recipeRepository;
-    private final ShoppingListConsolidationAgent consolidationAgent;
+    private final IngredientCategorizationAgent categorizationAgent;
+    private final IngredientCategoryCache categoryCache;
     private final AiProperties aiProperties;
+    private final TransactionOperations transactions;
 
     public ShoppingListService(ShoppingListRepository shoppingListRepository,
                                ShoppingListItemRepository shoppingListItemRepository,
                                RecipeRepository recipeRepository,
-                               ShoppingListConsolidationAgent consolidationAgent,
-                               AiProperties aiProperties) {
+                               IngredientCategorizationAgent categorizationAgent,
+                               IngredientCategoryCache categoryCache,
+                               AiProperties aiProperties,
+                               TransactionOperations transactions) {
         this.shoppingListRepository = shoppingListRepository;
         this.shoppingListItemRepository = shoppingListItemRepository;
         this.recipeRepository = recipeRepository;
-        this.consolidationAgent = consolidationAgent;
+        this.categorizationAgent = categorizationAgent;
+        this.categoryCache = categoryCache;
         this.aiProperties = aiProperties;
+        this.transactions = transactions;
     }
 
     @Transactional
@@ -92,63 +105,100 @@ public class ShoppingListService {
         });
     }
 
-    @Transactional
+    /**
+     * Consolide la sélection en code (produits de base exclus, ingrédients de même nom fusionnés,
+     * quantités de même unité additionnées) puis range chaque article par rayon : cache d'abord,
+     * LLM seulement pour les ingrédients encore inconnus, appelé hors transaction.
+     */
     public ShoppingList consolidate() {
-        ShoppingList list = getOrCreateActiveList();
+        List<SourceIngredient> ingredients = transactions.execute(status -> readSelectedIngredients());
+        List<ConsolidatedLine> lines = new IngredientConsolidator(aiProperties.shoppingList().basicNecessities())
+                .consolidate(ingredients);
+        log.info("Consolidating shopping list: {} ingredients → {} items", ingredients.size(), lines.size());
+        Map<String, ShoppingCategory> categories = categorize(lines);
+        return transactions.execute(status -> saveConsolidation(lines, categories));
+    }
 
+    private List<SourceIngredient> readSelectedIngredients() {
+        ShoppingList list = getOrCreateActiveList();
         if (list.getRecipes().isEmpty()) {
             throw new EmptySelectionException("Aucune recette dans la sélection. Ajoutez des recettes avant de consolider.");
         }
-
-        String ingredientsText = buildIngredientsText(list);
-        log.info("Consolidating shopping list with {} recipes", list.getRecipes().size());
-
-        ShoppingListConsolidationResult result;
-        try {
-            result = consolidationAgent.consolidate(ingredientsText);
-        } catch (Exception e) {
-            log.error("Shopping list consolidation agent error: {}", e.getMessage(), e);
-            throw e;
+        List<SourceIngredient> ingredients = new ArrayList<>();
+        for (ShoppingListRecipe selection : list.getRecipes()) {
+            String recipeId = selection.getRecipeIdSnapshot();
+            recipeRepository.findById(recipeId).ifPresentOrElse(
+                    recipe -> recipe.getIngredientGroups().forEach(group -> group.getIngredients().forEach(ingredient ->
+                            ingredients.add(new SourceIngredient(recipeId, ingredient.getName(), ingredient.getDescription())))),
+                    () -> log.warn("Recipe {} not found when consolidating the shopping list", recipeId));
         }
+        return ingredients;
+    }
+
+    /** Rayon de chaque ligne, par clé : cache, puis LLM pour les clés inconnues (résultat mis en cache). */
+    Map<String, ShoppingCategory> categorize(List<ConsolidatedLine> lines) {
+        Map<String, ShoppingCategory> categories = new HashMap<>(
+                categoryCache.findAll(lines.stream().map(ConsolidatedLine::key).toList()));
+        List<ConsolidatedLine> unknown = lines.stream().filter(l -> !categories.containsKey(l.key())).toList();
+        if (unknown.isEmpty()) {
+            return categories;
+        }
+
+        StringBuilder request = new StringBuilder();
+        for (int i = 0; i < unknown.size(); i++) {
+            request.append(i + 1).append(". ").append(unknown.get(i).name()).append("\n");
+        }
+        IngredientCategorizationResult result;
+        try {
+            result = categorizationAgent.categorize(request.toString());
+        } catch (RuntimeException e) {
+            log.error("Ingredient categorization failed: {}", e.getMessage());
+            throw AiFailure.wrap(e);
+        }
+
+        Map<String, ShoppingCategory> learned = new HashMap<>();
+        if (result != null && result.items() != null) {
+            for (IngredientCategorizationResult.CategorizedIngredient item : result.items()) {
+                // Only refs we sent are trusted; an unknown or missing one stays uncategorized (OTHER).
+                if (item != null && item.category() != null && item.ref() >= 1 && item.ref() <= unknown.size()) {
+                    learned.putIfAbsent(unknown.get(item.ref() - 1).key(), item.category());
+                }
+            }
+        }
+        if (learned.size() < unknown.size()) {
+            log.warn("LLM categorized {} of {} new ingredients; the others default to OTHER", learned.size(), unknown.size());
+        }
+        categoryCache.saveAll(learned);
+        categories.putAll(learned);
+        return categories;
+    }
+
+    private ShoppingList saveConsolidation(List<ConsolidatedLine> lines, Map<String, ShoppingCategory> categories) {
+        ShoppingList list = getOrCreateActiveList();
+        Map<String, String> recipeNames = new HashMap<>();
+        list.getRecipes().forEach(r -> recipeNames.put(r.getRecipeIdSnapshot(), r.getRecipeNameSnapshot()));
 
         // Remove previously consolidated (non-custom) items, keep custom items
         list.getItems().removeIf(item -> !item.isCustom());
 
-        // Add new consolidated items
-        List<ShoppingListConsolidationResult.ConsolidatedItem> consolidatedItems =
-                result.items() != null ? result.items() : List.of();
-
         int sortOrder = 0;
-        for (ShoppingListConsolidationResult.ConsolidatedItem consolidated : consolidatedItems) {
-            if (consolidated.name() == null || consolidated.name().isBlank()) {
-                continue;
-            }
-            List<String> sourceIds = (consolidated.sourceRecipeIds() != null && !consolidated.sourceRecipeIds().isEmpty())
-                    ? consolidated.sourceRecipeIds()
-                    : list.getRecipes().stream().map(ShoppingListRecipe::getRecipeIdSnapshot).toList();
+        for (ConsolidatedLine line : lines) {
             Map<String, String> sourceNames = new HashMap<>();
-            for (ShoppingListRecipe r : list.getRecipes()) {
-                if (sourceIds.contains(r.getRecipeIdSnapshot())) {
-                    sourceNames.put(r.getRecipeIdSnapshot(), r.getRecipeNameSnapshot());
-                }
-            }
-            ShoppingListItem item = new ShoppingListItem(
+            line.sourceRecipeIds().stream().filter(recipeNames::containsKey)
+                    .forEach(id -> sourceNames.put(id, recipeNames.get(id)));
+            list.getItems().add(new ShoppingListItem(
                     list,
-                    consolidated.name(),
-                    consolidated.quantity(),
-                    consolidated.category() != null ? consolidated.category() : ShoppingCategory.OTHER,
-                    sourceIds,
+                    line.name(),
+                    line.quantity(),
+                    categories.getOrDefault(line.key(), ShoppingCategory.OTHER),
+                    line.sourceRecipeIds(),
                     sourceNames,
-                    sortOrder++
-            );
-            list.getItems().add(item);
+                    sortOrder++));
         }
 
-        // Mark all recipes in selection as consolidated
         list.getRecipes().forEach(r -> r.setConsolidated(true));
         list.setConsolidatedAt(Instant.now());
         list.setUpdatedAt(Instant.now());
-
         return shoppingListRepository.save(list);
     }
 
@@ -193,37 +243,6 @@ public class ShoppingListService {
             list.setUpdatedAt(Instant.now());
             shoppingListRepository.save(list);
         });
-    }
-
-    private String buildIngredientsText(ShoppingList list) {
-        List<String> excluded = aiProperties.shoppingList().basicNecessities();
-        StringBuilder sb = new StringBuilder();
-        sb.append("Produits de base à exclure absolument : ")
-          .append(String.join(", ", excluded))
-          .append("\n\n");
-        sb.append("Ingrédients des recettes sélectionnées :\n\n");
-
-        for (ShoppingListRecipe selection : list.getRecipes()) {
-            String recipeId = selection.getRecipeIdSnapshot();
-            sb.append("Recette : ").append(selection.getRecipeNameSnapshot())
-              .append(" [ID: ").append(selection.getRecipeIdSnapshot()).append("]\n");
-
-            recipeRepository.findById(recipeId).ifPresentOrElse(recipe -> {
-                for (IngredientGroup group : recipe.getIngredientGroups()) {
-                    for (Ingredient ingredient : group.getIngredients()) {
-                        sb.append("- ").append(ingredient.getName());
-                        if (ingredient.getDescription() != null && !ingredient.getDescription().isBlank()) {
-                            sb.append(" (").append(ingredient.getDescription()).append(")");
-                        }
-                        sb.append("\n");
-                    }
-                }
-            }, () -> log.warn("Recipe {} not found when building ingredients text", recipeId));
-
-            sb.append("\n");
-        }
-
-        return sb.toString();
     }
 
     public static class EmptySelectionException extends RuntimeException {

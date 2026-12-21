@@ -49,12 +49,23 @@ public final class IngredientMatcher {
     }
 
     /** Minuscules, sans accents, ponctuation et tirets remplacés par des espaces. */
-    static String normalize(String text) {
+    public static String normalize(String text) {
         String withoutLigatures = text.replace("œ", "oe").replace("Œ", "Oe").replace("æ", "ae").replace("Æ", "Ae");
         String withoutAccents = Normalizer.normalize(withoutLigatures, Normalizer.Form.NFD).replaceAll("\\p{M}", "");
         return withoutAccents.toLowerCase(Locale.ROOT)
                 .replaceAll("[^a-z0-9]+", " ")
                 .strip();
+    }
+
+    /**
+     * Clé de comparaison d'un libellé : normalisé ({@link #normalize}) et chaque mot au singulier.
+     * {@code "Tomates cerises"} et {@code "tomate cerise"} ont la même clé.
+     */
+    public static String key(String text) {
+        return Arrays.stream(normalize(text).split(" "))
+                .filter(token -> !token.isBlank())
+                .map(IngredientMatcher::singular)
+                .collect(Collectors.joining(" "));
     }
 
     private static String singular(String token) {
